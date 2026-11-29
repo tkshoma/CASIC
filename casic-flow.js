@@ -107,6 +107,20 @@ function classifyControlLine(rawLine) {
     }
 
     if (kw === 'else') {
+        // else(b) 形式（if(not(b)) と同じ独立した条件分岐命令）
+        if (rest.startsWith('(')) {
+            const paren = extractParenHead(rest);
+            if (!paren) {
+                return { kind: 'error', keyword: 'else', message: 'else(b)命令の条件括弧が正しくありません' };
+            }
+            const isSingleLine = (paren.after !== '');
+            return {
+                kind: isSingleLine ? 'else_cond_single' : 'else_cond_multi',
+                keyword: 'else',
+                condExpr: paren.inside,
+                inlineCode: paren.after
+            };
+        }
         if (rawAfterKw !== '' && !isSpaceChar(rawAfterKw[0]) && rawAfterKw[0] !== ':' && rawAfterKw[0] !== '"' && rawAfterKw[0] !== "'" && rawAfterKw[0] !== '/') {
             return { kind: 'normal' };
         }
@@ -185,6 +199,15 @@ function buildControlFlowStructure(lines, startLineOffset = 1, registerFunctions
             info.block = block;
             info.branchIndex = 0;
             stack.push(block);
+        } else if (info.kind === 'else_cond_multi') {
+            const block = {
+                type: 'else_cond',
+                startLine: idx,
+                condExpr: info.condExpr,
+                endLine: lines.length
+            };
+            info.block = block;
+            stack.push(block);
         } else if (info.kind === 'for_multi') {
             const block = {
                 type: 'for',
@@ -237,10 +260,9 @@ function buildControlFlowStructure(lines, startLineOffset = 1, registerFunctions
                 });
             }
         } else if (info.kind === 'end') {
-            // ★ ここがバグの原因でした（stack.pop() に修正し、正しくブロックを閉じるようにしました）
             const top = stack.length > 0 ? stack.pop() : null;
             if (!top) {
-                errors.push('[Line ' + lineNum + '] 対応するif, for, while, funがない余分なendがあります');
+                errors.push('[Line ' + lineNum + '] 対応するif, else(b), for, while, funがない余分なendがあります');
             } else {
                 top.endLine = idx;
                 info.block = top;
@@ -306,98 +328,43 @@ function parseForSpecAndEvaluateCount(condExpr, lineNum) {
 
 function resolveBreakTargetLine(lineIdx, count, cfStructure, totalLines) {
     const enclosing = cfStructure.enclosingByLine[lineIdx] || [];
-    if (enclosing.length === 0) {
+    const breakable = enclosing.filter(function(b) {
+        return b.type === 'if' || b.type === 'else_cond' || b.type === 'for' || b.type === 'while';
+    });
+    if (breakable.length === 0) {
         return totalLines;
     }
-    const targetIdx = Math.max(0, enclosing.length - count);
-    const targetBlock = enclosing[targetIdx];
+    const targetIdx = Math.max(0, breakable.length - count);
+    const targetBlock = breakable[targetIdx];
     return targetBlock.endLine + 1;
 }
 
-// ==========================================
-// 3. ラベル（to / go）解析 
-// ==========================================
-
-function parseToLabelLiteral(rawArg, lineNum) {
-    const s = cleanText(rawArg);
-    if (s === '') {
-        return { label: null, error: '[Line ' + lineNum + '] to命令には移動先ラベルが必要です' };
-    }
-    if (s.endsWith('$')) {
-        return { label: null, error: '[Line ' + lineNum + '] to命令には変数・式($)は指定できません: ' + s };
-    }
-    let literal = s;
-    if ((literal.startsWith('"') && literal.endsWith('"')) || (literal.startsWith("'") && literal.endsWith("'"))) {
-        if (literal.length >= 2) {
-            literal = unescapeCasicString(literal.slice(1, -1));
+function resolveContinueTargetLine(lineIdx, count, cfStructure, totalLines) {
+    const enclosing = cfStructure.enclosingByLine[lineIdx] || [];
+    const loops = [];
+    for (let i = 0; i < enclosing.length; i++) {
+        if (enclosing[i].type === 'for' || enclosing[i].type === 'while') {
+            loops.push(enclosing[i]);
         }
-    } else if (literal.startsWith('/')) {
-        literal = unescapeCasicString(literal.slice(1));
     }
-    return { label: literal.toLowerCase(), error: null };
+    if (loops.length === 0) {
+        return totalLines;
+    }
+    const targetIdx = Math.max(0, loops.length - count);
+    // 内側のforループを飛び越えて外側のループをcontinueする場合、内側のforStateをリセット
+    for (let i = loops.length - 1; i > targetIdx; i--) {
+        if (loops[i].type === 'for') {
+            delete state.forStates[loops[i].startLine];
+        }
+    }
+    const targetLoop = loops[targetIdx];
+    return targetLoop.endLine;
 }
 
-function evaluateGoTargetLabel(rawArg, lineNum) {
-    const s = cleanText(rawArg);
-    if (s === '') {
-        return { label: null, error: '[Line ' + lineNum + '] go命令には移動先ラベルが必要です' };
-    }
-    if (s.endsWith('$')) {
-        const exprPart = cleanText(s.slice(0, -1));
-        if (exprPart === '') {
-            return { label: null, error: '[Line ' + lineNum + '] go命令の$の前に式がありません' };
-        }
-        const evaluated = toDisplayString(evaluateExpression(exprPart));
-        return { label: String(evaluated).toLowerCase(), error: null };
-    }
+// ==========================================
+// 3. ラベル解析 (互換用スタブ)
+// ==========================================
 
-    let literal = s;
-    if ((literal.startsWith('"') && literal.endsWith('"')) || (literal.startsWith("'") && literal.endsWith("'"))) {
-        if (literal.length >= 2) {
-            literal = unescapeCasicString(literal.slice(1, -1));
-        }
-    } else if (literal.startsWith('/')) {
-        literal = unescapeCasicString(literal.slice(1));
-    }
-    return { label: literal.toLowerCase(), error: null };
-}
-
-function buildLabelMap(lines, startLineOffset = 1) {
-    const labels = {};
-    const errors = [];
-
-    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-        const lineNum = startLineOffset + lineIdx;
-        const stmts = splitStatementsByColon(lines[lineIdx]);
-
-        for (let stmtIdx = 0; stmtIdx < stmts.length; stmtIdx++) {
-            const stmt = cleanText(stmts[stmtIdx]);
-            if (stmt === '') continue;
-
-            const i = readCommandWordLength(stmt);
-            if (i === 0) continue;
-
-            const wordLower = stmt.slice(0, i).toLowerCase();
-            const rest = stmt.slice(i);
-            const restTrimmed = cleanText(rest);
-
-            if (matchAssignmentOp(restTrimmed) !== null || restTrimmed.startsWith('[') || restTrimmed.startsWith('{')) continue;
-
-            if (wordLower === 'to' && (rest === '' || isSpaceChar(rest[0]) || rest[0] === '"' || rest[0] === "'" || rest[0] === '/')) {
-                const parsed = parseToLabelLiteral(restTrimmed, lineNum);
-                if (parsed.error) {
-                    errors.push(parsed.error);
-                } else if (parsed.label !== null) {
-                    if (Object.prototype.hasOwnProperty.call(labels, parsed.label)) {
-                        const firstLine = labels[parsed.label].lineIdx + startLineOffset;
-                        errors.push('[Line ' + lineNum + '] 同じラベル "' + parsed.label + '" を持つto命令は複数記述できません (1つ目: Line ' + firstLine + ')');
-                    } else {
-                        labels[parsed.label] = { lineIdx: lineIdx, stmtIdx: stmtIdx };
-                    }
-                }
-            }
-        }
-    }
-
-    return { labels, errors };
+function buildLabelMap() {
+    return { labels: {}, errors: [] };
 }

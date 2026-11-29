@@ -400,7 +400,7 @@ function tryExecuteVariableAssignment(trimmed) {
 }
 
 // ==========================================
-// 3. 配列・変数・辞書の操作命令 (4章・5章・7章)
+// 3. 配列・変数・辞書の操作命令 (3章・4章・6章)
 // ==========================================
 
 function executeSortOrRevCommand(cmdLower, restRaw) {
@@ -825,8 +825,27 @@ function executeFetchCommand(restRaw) {
     }
 }
 
+function executeSaveCommand(restRaw) {
+    const args = splitCommandTargetArgs(restRaw);
+    if (args.length < 1 || cleanText(args[0]) === '') {
+        throw new Error('save命令には保存するキー名を指定してください');
+    }
+    const keyStr = toDisplayString(evaluateExpression(args[0]));
+    const valStr = args.length >= 2 ? toDisplayString(evaluateExpression(args[1])) : "";
+    state.saveStore[keyStr] = valStr;
+}
+
+function executeGameCommand(restRaw) {
+    const trimmed = cleanText(restRaw);
+    if (trimmed === '') {
+        state.isGameMode = true;
+    } else {
+        state.isGameMode = isCasicTruthy(evaluateExpression(trimmed));
+    }
+}
+
 // ==========================================
-// 4. 入出力の命令（in / charin / allin / resetin / out / put）
+// 4. 入出力の命令（in / charin / allin / resetin / filein / out / put）
 // ==========================================
 
 function splitInTargetList(targetStr) {
@@ -1004,6 +1023,20 @@ function executeResetinCommand(restRaw) {
     state.inputPtr = 0;
 }
 
+function executeFileinCommand(restRaw) {
+    const trimmed = cleanText(restRaw);
+    if (trimmed === '') {
+        throw new Error('filein命令にはファイル名を指定してください');
+    }
+    const filename = toDisplayString(evaluateExpression(trimmed));
+    let content = '';
+    if (typeof getImportedText === 'function') {
+        content = getImportedText(filename);
+    }
+    state.customInputText = String(content).split('\r\n').join('\n');
+    state.inputPtr = 0;
+}
+
 function flushFunctionOutput(baseOut) {
     if (state.funcOutputBuffer !== '') {
         const combined = state.funcOutputBuffer + (baseOut || '');
@@ -1178,7 +1211,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
             coords = args.map(a => num(a, 0)).flat(Infinity);
         }
 
-        if (coords.length < 6) return; // 最低3点必要
+        if (coords.length < 6) return;
 
         offCtx.save();
         offCtx.globalAlpha = alpha;
@@ -1206,7 +1239,6 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
     }
 
     if (cmdLower === 'g_rect') {
-        // ★ バグ修正箇所：数学的な -w/2 による半端なピクセル（アンチエイリアス）を排除し、指定ピクセルをピッタリ塗るように修正
         if (args.length >= 3) {
             const c = str(args[0], "#000000");
             const x1 = num(args[1], 0);
@@ -1225,17 +1257,12 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
             offCtx.save();
             offCtx.globalAlpha = 1;
             offCtx.fillStyle = c;
-            
-            // Y座標は Canvas では下方向が正。
-            // CASICの左下を原点とする仕様に合わせるため、top座標を変換して1px分ずらします。
             const htmlCanvasY = casicCanvas.getHeight() - 1 - top;
-            
             offCtx.fillRect(left, htmlCanvasY, w, h);
             offCtx.restore();
             return;
         }
 
-        // 辞書モード (d{})
         let d = {};
         if (args.length === 1) {
             const v = evaluateExpression(args[0]);
@@ -1287,6 +1314,15 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
                 y: num(args[2], 0),
                 w: num(args[3], 0) * 2,
                 h: num(args[3], 0) * 2,
+                fill: 1
+            };
+        } else if (args.length === 3) {
+            d = {
+                color: "#000000",
+                x: num(args[0], 0),
+                y: num(args[1], 0),
+                w: num(args[2], 0) * 2,
+                h: num(args[2], 0) * 2,
                 fill: 1
             };
         } else {
@@ -1345,7 +1381,6 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
                 clipY = Number(clipArr[1]) || 0;
                 clipW = Number(clipArr[2]) || img.width;
                 clipH = Number(clipArr[3]) || img.height;
-                // CASIC側のclipは左下が基準。imgのdrawImageは左上が基準。
                 clipY = img.height - clipY - clipH;
             }
         }
@@ -1410,7 +1445,6 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         offCtx.translate(x, casicCanvas.transformY(y));
         offCtx.rotate(rot * Math.PI / 180);
         
-        // 改行と幅制限
         const wLimit = d['w'] !== undefined && d['w'] !== '' && d['w'] !== '∞' ? Number(d['w']) : Infinity;
         const lineH = d['h'] !== undefined && d['h'] !== '' ? Number(d['h']) : size * 1.3;
 

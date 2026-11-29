@@ -158,43 +158,148 @@ function xorBig(a, b) {
 }
 
 // ==========================================
-// 1.5 物理的キーボード入力のトラッキング
+// 1.5 物理的キーボード・マウス入力のトラッキング (AutoHotkey v2 準拠)
 // ==========================================
+const MOUSE_KEY_SET = new Set([
+    'lbutton', 'rbutton', 'mbutton', 'xbutton1', 'xbutton2',
+    'wheelup', 'wheeldown', 'wheelleft', 'wheelright'
+]);
+
 const keyInputState = {
     current: new Set(),
     pressedSinceLastTick: new Set(),
-    releasedSinceLastTick: new Set()
+    releasedSinceLastTick: new Set(),
+    activeWheels: new Set(),
+    mouseX: 0,
+    mouseY: 0
 };
 
 function getCasicKeyName(eKey, eCode) {
-    if (eKey.length === 1) {
+    // 修飾キー（左右区別）
+    if (eCode === 'ShiftLeft') return 'lshift';
+    if (eCode === 'ShiftRight') return 'rshift';
+    if (eCode === 'ControlLeft') return 'lctrl';
+    if (eCode === 'ControlRight') return 'rctrl';
+    if (eCode === 'AltLeft') return 'lalt';
+    if (eCode === 'AltRight') return 'ralt';
+    if (eCode === 'MetaLeft') return 'lwin';
+    if (eCode === 'MetaRight') return 'rwin';
+
+    // 矢印キー (AHK: Up, Down, Left, Right)
+    if (eCode === 'ArrowUp' || eKey === 'ArrowUp') return 'up';
+    if (eCode === 'ArrowDown' || eKey === 'ArrowDown') return 'down';
+    if (eCode === 'ArrowLeft' || eKey === 'ArrowLeft') return 'left';
+    if (eCode === 'ArrowRight' || eKey === 'ArrowRight') return 'right';
+
+    // テンキー (AHK: Numpad0~Numpad9, NumpadAdd等)
+    if (eCode && eCode.startsWith('Numpad')) {
+        if (eCode === 'NumpadEnter') return 'numpadenter';
+        if (eCode === 'NumpadDivide') return 'numpaddiv';
+        if (eCode === 'NumpadMultiply') return 'numpadmult';
+        if (eCode === 'NumpadAdd') return 'numpadadd';
+        if (eCode === 'NumpadSubtract') return 'numpadsub';
+        if (eCode === 'NumpadDecimal') {
+            return (eKey === 'Delete' || eKey === 'Del') ? 'numpaddel' : 'numpaddot';
+        }
+        if (eCode.length === 7 && isDigitChar(eCode[6])) {
+            if (eKey.length === 1 && isDigitChar(eKey)) {
+                return 'numpad' + eCode[6];
+            }
+            const numOffMap = {
+                '0': 'numpadins', '1': 'numpadend', '2': 'numpaddown',
+                '3': 'numpadpgdn', '4': 'numpadleft', '5': 'numpadclear',
+                '6': 'numpadright', '7': 'numpadhome', '8': 'numpadup', '9': 'numpadpgup'
+            };
+            return numOffMap[eCode[6]] || ('numpad' + eCode[6]);
+        }
+    }
+
+    // ファンクションキー (F1~F24)
+    if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(eKey)) {
         return eKey.toLowerCase();
     }
-    if (eCode.startsWith('Numpad') && eCode.length === 7 && isDigitChar(eCode[6])) {
-        return 'num' + eCode[6];
-    }
-    if (eKey.startsWith('F') && eKey.length <= 3) return eKey;
 
     const lower = eKey.toLowerCase();
-    if (lower === ' ') return 'space';
-    if (lower === 'escape') return 'escape';
-    if (lower === 'enter') return 'enter';
+    if (lower === ' ' || eCode === 'Space') return 'space';
     if (lower === 'tab') return 'tab';
+    if (lower === 'enter') return 'enter';
+    if (lower === 'escape' || lower === 'esc') return 'escape';
     if (lower === 'backspace') return 'backspace';
-    if (lower === 'delete') return 'delete';
-    
-    if (lower === 'shift') return eCode === 'ShiftRight' ? 'right_shift' : 'left_shift';
-    if (lower === 'control') return eCode === 'ControlRight' ? 'right_control' : 'left_control';
-    if (lower === 'alt') return 'alt';
-    if (lower === 'meta') return 'command';
+    if (lower === 'delete' || lower === 'del') return 'delete';
+    if (lower === 'insert' || lower === 'ins') return 'insert';
+    if (lower === 'home') return 'home';
+    if (lower === 'end') return 'end';
+    if (lower === 'pageup') return 'pgup';
+    if (lower === 'pagedown') return 'pgdn';
+    if (lower === 'capslock') return 'capslock';
+    if (lower === 'scrolllock') return 'scrolllock';
+    if (lower === 'numlock') return 'numlock';
+    if (lower === 'printscreen') return 'printscreen';
+    if (lower === 'pause') return 'pause';
+    if (lower === 'contextmenu' || eCode === 'ContextMenu') return 'appskey';
 
-    if (lower === 'arrowup') return 'up_arrow';
-    if (lower === 'arrowdown') return 'down_arrow';
-    if (lower === 'arrowleft') return 'left_arrow';
-    if (lower === 'arrowright') return 'right_arrow';
-    if (lower === 'fn') return 'function';
+    if (lower === 'shift') return 'lshift';
+    if (lower === 'control') return 'lctrl';
+    if (lower === 'alt') return 'lalt';
+    if (lower === 'meta') return 'lwin';
 
+    if (eKey.length === 1) {
+        return lower;
+    }
     return lower;
+}
+
+function normalizeAhkKeyQuery(rawKey) {
+    const q = cleanText(rawKey).toLowerCase();
+    const aliasMap = {
+        'esc': 'escape',
+        'bs': 'backspace',
+        'del': 'delete',
+        'ins': 'insert',
+        'lcontrol': 'lctrl',
+        'rcontrol': 'rctrl',
+        'control': 'ctrl',
+        'left_arrow': 'left',
+        'right_arrow': 'right',
+        'up_arrow': 'up',
+        'down_arrow': 'down',
+        'left_shift': 'lshift',
+        'right_shift': 'rshift',
+        'left_control': 'lctrl',
+        'right_control': 'rctrl'
+    };
+    return Object.prototype.hasOwnProperty.call(aliasMap, q) ? aliasMap[q] : q;
+}
+
+function isAhkKeyMatchedInSet(targetSet, rawQuery) {
+    const q = normalizeAhkKeyQuery(rawQuery);
+    if (!q) return false;
+    if (MOUSE_KEY_SET.has(q) && !state.isGameMode) {
+        return false;
+    }
+    if (q === 'shift') return targetSet.has('lshift') || targetSet.has('rshift') || targetSet.has('shift');
+    if (q === 'ctrl') return targetSet.has('lctrl') || targetSet.has('rctrl') || targetSet.has('ctrl');
+    if (q === 'alt') return targetSet.has('lalt') || targetSet.has('ralt') || targetSet.has('alt');
+    if (q === 'win') return targetSet.has('lwin') || targetSet.has('rwin') || targetSet.has('win');
+    return targetSet.has(q);
+}
+
+function getActiveAhkKeysList() {
+    const arr = [];
+    keyInputState.current.forEach(function(k) {
+        if (MOUSE_KEY_SET.has(k) && !state.isGameMode) return;
+        arr.push(k);
+    });
+    return arr;
+}
+
+function getAhkMouseButtonName(buttonCode) {
+    if (buttonCode === 0) return 'lbutton';
+    if (buttonCode === 1) return 'mbutton';
+    if (buttonCode === 2) return 'rbutton';
+    if (buttonCode === 3) return 'xbutton1';
+    if (buttonCode === 4) return 'xbutton2';
+    return null;
 }
 
 window.addEventListener('keydown', function(e) {
@@ -214,13 +319,50 @@ window.addEventListener('keyup', function(e) {
     }
 });
 
+window.addEventListener('mousedown', function(e) {
+    const btnName = getAhkMouseButtonName(e.button);
+    if (btnName && !keyInputState.current.has(btnName)) {
+        keyInputState.current.add(btnName);
+        keyInputState.pressedSinceLastTick.add(btnName);
+    }
+});
+
+window.addEventListener('mouseup', function(e) {
+    const btnName = getAhkMouseButtonName(e.button);
+    if (btnName && keyInputState.current.has(btnName)) {
+        keyInputState.current.delete(btnName);
+        keyInputState.releasedSinceLastTick.add(btnName);
+    }
+});
+
+window.addEventListener('wheel', function(e) {
+    let wName = null;
+    if (e.deltaY < 0) wName = 'wheelup';
+    else if (e.deltaY > 0) wName = 'wheeldown';
+    else if (e.deltaX < 0) wName = 'wheelleft';
+    else if (e.deltaX > 0) wName = 'wheelright';
+
+    if (wName) {
+        keyInputState.current.add(wName);
+        keyInputState.pressedSinceLastTick.add(wName);
+        keyInputState.activeWheels.add(wName);
+    }
+}, { passive: true });
+
 function resetKeyTickState() {
     keyInputState.pressedSinceLastTick.clear();
     keyInputState.releasedSinceLastTick.clear();
+    if (keyInputState.activeWheels.size > 0) {
+        keyInputState.activeWheels.forEach(function(w) {
+            keyInputState.current.delete(w);
+            keyInputState.releasedSinceLastTick.add(w);
+        });
+        keyInputState.activeWheels.clear();
+    }
 }
 
 // ==========================================
-// 2. CASIC ランタイム状態・同義語（エイリアス）定義
+// 2. CASIC ランタイム状態・命令/関数定義
 // ==========================================
 const state = {
     vars: {},
@@ -231,6 +373,9 @@ const state = {
     funcOutputBuffer: '',
     forStates: {},
     inputPtr: 0,
+    customInputText: null,
+    isGameMode: false,
+    saveStore: {},
     rngSeed: null,
     stepEvaluateBranch: false,
     isStopped: false,
@@ -239,115 +384,24 @@ const state = {
     pc: 0,
     totalSteps: 0,
     warnings: [],
-    
-    // 非同期強制停止・ステップ実行判定フラグ
     isAborting: false,
     isStepMode: false,
-    
     lastTickTime: null,
     lastFrameTime: null
 };
 
 const COMMAND_ALIASES = {
     'fin': 'exit',
-    'inchar': 'charin',
-    'inall': 'allin',
-    'inreset': 'resetin',
     'print': 'out',
-    's_sort': 'sort',
-    'l_sort': 'sort',
-    's_dsort': 'dsort',
-    'l_dsort': 'dsort',
-    's_rev': 'rev',
-    'l_rev': 'rev',
-    's_replace': 'replace',
-    'l_replace': 'replace',
-    'l_push': 'push',
     'ins': 'push',
-    'add': 'push',
-    'l_del': 'del',
-    'l_clear': 'clear',
-    'l_uniq': 'uniq'
+    'add': 'push'
 };
 
 function normalizeCommandName(cmdLower) {
     return Object.prototype.hasOwnProperty.call(COMMAND_ALIASES, cmdLower) ? COMMAND_ALIASES[cmdLower] : cmdLower;
 }
 
-const FUNCTION_ALIASES = {
-    'checkchar': 'charcheck',
-    'checkall': 'allcheck',
-    'c_abs': 'abs',
-    'c_not': 'not',
-    'c_sqrt': 'sqrt',
-    'c_round': 'round',
-    'c_floor': 'floor',
-    'celi': 'ceil',
-    'c_ceil': 'ceil',
-    'c_trunc': 'trunc',
-    'c_min': 'min',
-    'c_max': 'max',
-    'c_sum': 'sum',
-    'c_gcd': 'gcd',
-    'c_lcm': 'lcm',
-    'c_base': 'base',
-    'c_clamp': 'clamp',
-    'c_dist': 'dist',
-    'b_and': 'band',
-    'b_or': 'bor',
-    'b_xor': 'bxor',
-    'b_not': 'bnot',
-    'randh': 'hrand',
-    'randh.': 'hrand.',
-    'h_hash': 'hash',
-    'h_md5': 'md5',
-    'h_sha256': 'sha256',
-    's_len': 'len',
-    'l_len': 'len',
-    's_rev': 'rev',
-    'l_rev': 'rev',
-    's_sort': 'sort',
-    'l_sort': 'sort',
-    's_dsort': 'dsort',
-    'l_dsort': 'dsort',
-    's_find': 'find',
-    'l_find': 'find',
-    's_count': 'count',
-    'l_count': 'count',
-    's_replace': 'replace',
-    'l_replace': 'replace',
-    's_chr': 'chr',
-    's_ord': 'ord',
-    's_old': 'ord',
-    's_uni': 'uni',
-    's_split': 'split',
-    's_rep': 'rep',
-    's_trim': 'trim',
-    's_upper': 'upper',
-    's_lower': 'lower',
-    's_regex': 'regex',
-    's_if': 'if',
-    's_squeeze': 'squeeze',
-    's_between_get': 'between_get',
-    's_between_replace': 'between_replace',
-    's_between_list': 'between_list',
-    's_unescape': 'unescape',
-    's_at': 'at',
-    'l_at': 'at',
-    'd_at': 'at',
-    'l_join': 'join',
-    'l_grid': 'grid',
-    'l_flat': 'flat',
-    'l_bs': 'bs',
-    'l_uniq': 'uniq',
-    'd_has': 'has',
-    'd_keys': 'keys',
-    'd_json': 'json',
-    'd_g_shape': 'g_shape',
-    'd_g_image': 'g_image',
-    'd_g_text': 'g_text',
-    'd_a_sound': 'a_sound'
-};
+const FUNCTION_ALIASES = {};
 
 function normalizeFunctionName(funcNameLower) {
     return Object.prototype.hasOwnProperty.call(FUNCTION_ALIASES, funcNameLower) ? FUNCTION_ALIASES[funcNameLower] : funcNameLower;
@@ -355,52 +409,42 @@ function normalizeFunctionName(funcNameLower) {
 
 const COMMAND_KEYWORDS = new Set([
     'out', 'print', 'put',
-    'in', 'charin', 'inchar', 'allin', 'inall', 'resetin', 'inreset',
-    'if', 'elseif', 'else', 'end', 'for', 'while', 'break',
-    'go', 'to', 'fin', 'exit',
-    'sort', 's_sort', 'l_sort',
-    'dsort', 's_dsort', 'l_dsort',
-    'rev', 's_rev', 'l_rev',
-    'replace', 's_replace', 'l_replace',
-    'push', 'l_push', 'ins', 'add',
-    'del', 'l_del',
-    'clear', 'l_clear',
-    'uniq', 'l_uniq',
+    'in', 'charin', 'allin', 'resetin', 'filein',
+    'if', 'elseif', 'else', 'end', 'for', 'while', 'break', 'continue',
+    'fin', 'exit',
+    'sort', 'dsort', 'rev', 'replace',
+    'push', 'ins', 'add', 'del', 'clear', 'uniq',
     'seed', 'rename', 'stop', 'return', 'fun', 'wait', 'js',
-    'tick', 'frame', 'fetch',
+    'tick', 'frame', 'fetch', 'save', 'game',
     'g_size', 'g_smooth', 'g_clear', 'g_line', 'g_poly', 'g_rect', 'g_circle', 'g_image', 'g_text',
     'a_play', 'a_stop',
     'cont', 'run', 'goto', 'step', 'reset'
 ]);
 
 const BUILTIN_FUNCTION_NAMES = new Set([
-    'check', 'charcheck', 'checkchar', 'allcheck', 'checkall',
-    'abs', 'c_abs', 'not', 'c_not', 'sqrt', 'c_sqrt',
-    'round', 'c_round', 'floor', 'c_floor', 'ceil', 'celi', 'c_ceil', 'trunc', 'c_trunc',
-    'min', 'c_min', 'max', 'c_max', 'sum', 'c_sum', 'gcd', 'c_gcd', 'lcm', 'c_lcm',
-    'base', 'c_base', 'clamp', 'c_clamp', 'dist', 'c_dist', 'fix',
-    'sin', 'cos', 'tan', 'atan2',
-    'band', 'b_and', 'bor', 'b_or', 'bxor', 'b_xor', 'bnot', 'b_not',
-    'rand', 'rand.', 'hrand', 'randh', 'hrand.', 'randh.',
-    'hash', 'h_hash', 'md5', 'h_md5', 'sha256', 'h_sha256',
+    'check', 'charcheck', 'allcheck',
+    'abs', 'not', 'sqrt',
+    'round', 'floor', 'ceil', 'trunc',
+    'min', 'max', 'sum', 'gcd', 'lcm',
+    'base', 'clamp', 'dist', 'fix',
+    'sin', 'cos', 'tan', 'atan2', 'dx', 'dy', 'angle',
+    'band', 'bor', 'bxor', 'bnot',
+    'rand', 'rand.', 'hrand', 'hrand.',
+    'hash', 'md5', 'sha256',
     'big', 'num', 'str', 'eval',
-    'chr', 's_chr', 'ord', 's_ord', 's_old', 'uni', 's_uni',
-    'len', 's_len', 'l_len', 'rev', 's_rev', 'l_rev',
-    'sort', 's_sort', 'l_sort', 'dsort', 's_dsort', 'l_dsort',
-    'find', 's_find', 'l_find', 'count', 's_count', 'l_count', 'replace', 's_replace', 'l_replace',
-    'split', 's_split', 'rep', 's_rep', 'trim', 's_trim',
-    'upper', 's_upper', 'lower', 's_lower', 'regex', 's_regex', 'if', 's_if',
-    'squeeze', 's_squeeze',
-    'between_get', 's_between_get',
-    'between_replace', 's_between_replace',
-    'between_list', 's_between_list',
-    'unescape', 's_unescape', 'base64', 'unbase64',
-    'at', 's_at', 'l_at', 'd_at',
-    'join', 'l_join', 'grid', 'l_grid', 'flat', 'l_flat', 'bs', 'l_bs', 'uniq', 'l_uniq',
-    'has', 'd_has', 'keys', 'key', 'd_keys', 'json', 'd_json',
-    'g_shape', 'd_g_shape', 'g_image', 'd_g_image', 'g_text', 'd_g_text', 'g_color',
-    'a_sound', 'd_a_sound',
-    'key', 'key_up', 'key_down', 'keys', 'fps', 'tps'
+    'chr', 'ord', 'uni',
+    'len', 'rev', 'sort', 'dsort',
+    'find', 'count', 'replace',
+    'split', 'rep', 'trim',
+    'upper', 'lower', 'regex', 'if',
+    'squeeze', 'between_get', 'between_replace', 'between_list',
+    'unescape', 'base64', 'unbase64', 'file', 'at',
+    'join', 'grid', 'flat', 'bs', 'uniq',
+    'has', 'keys', 'json',
+    'g_shape', 'g_image', 'g_text', 'g_color',
+    'a_sound',
+    'key', 'key_up', 'key_down',
+    'fps', 'tps', 'load'
 ]);
 
 const ASSIGN_OPS = ['/.=', '+=', '-=', '&=', '*=', '/=', '%=', '='];
@@ -432,6 +476,10 @@ function getVar(name) {
     const key = cleanText(name).toLowerCase();
     if (key === 'true') return "1";
     if (key === 'false') return "0";
+    if (state.isGameMode) {
+        if (key === 'mouse_x') return String(keyInputState.mouseX);
+        if (key === 'mouse_y') return String(keyInputState.mouseY);
+    }
     const scope = resolveVarScope(key);
     if (scope.isLocal) {
         return Object.prototype.hasOwnProperty.call(scope.frame.locals, scope.key) ? scope.frame.locals[scope.key] : "";
@@ -442,6 +490,7 @@ function getVar(name) {
 function setVar(name, val) {
     const key = cleanText(name).toLowerCase();
     if (key === 'true' || key === 'false') return;
+    if (state.isGameMode && (key === 'mouse_x' || key === 'mouse_y')) return;
     const scope = resolveVarScope(key);
     if (scope.isLocal) {
         scope.frame.locals[scope.key] = String(val);
@@ -665,6 +714,9 @@ function parseCasicJsonToDict(rawVal) {
 // ==========================================
 
 function getRawInputString() {
+    if (typeof state.customInputText === 'string') {
+        return state.customInputText;
+    }
     const el = document.getElementById('input-data');
     if (!el) return '';
     return String(el.value).split('\r\n').join('\n');

@@ -433,6 +433,26 @@ function applyRelationalOp(leftVal, rightVal, op) {
     return res ? "1" : "0";
 }
 
+function normalizeCasicDecimalString(rawStr) {
+    let s = cleanText(rawStr);
+    if (isBigIntString(s)) s = s.slice(0, -1);
+    let sign = '';
+    if (s.startsWith('-')) {
+        sign = '-';
+        s = s.slice(1);
+    } else if (s.startsWith('+')) {
+        s = s.slice(1);
+    }
+    const parts = s.split('.');
+    let intPart = (parts[0] || '0').replace(/^0+(?=\d)/, '');
+    if (intPart === '') intPart = '0';
+    let decPart = parts.length > 1 ? parts[1].replace(/0+$/, '') : '';
+    if (intPart === '0' && decPart === '') {
+        return '0';
+    }
+    return sign + intPart + (decPart !== '' ? ('.' + decPart) : '');
+}
+
 function areCasicValuesEqual(v1, v2) {
     if (Array.isArray(v1) || Array.isArray(v2) || isPlainDictObject(v1) || isPlainDictObject(v2)) {
         return JSON.stringify(v1) === JSON.stringify(v2);
@@ -440,10 +460,28 @@ function areCasicValuesEqual(v1, v2) {
     const s1 = String(v1);
     const s2 = String(v2);
     if (isNumericLiteralString(s1) && isNumericLiteralString(s2)) {
-        const n1 = parseCasicNumber(s1);
-        const n2 = parseCasicNumber(s2);
-        if (n1.rank === 2 && n2.rank === 2) return n1.big === n2.big;
-        return n1.num === n2.num;
+        const c1 = cleanText(s1);
+        const c2 = cleanText(s2);
+        if (isInfinityString(c1) || isInfinityString(c2)) {
+            return parseCasicNumber(c1).num === parseCasicNumber(c2).num;
+        }
+        const isBig1 = isBigIntString(c1);
+        const isBig2 = isBigIntString(c2);
+
+        // どちらも15文字未満（かつBigIntでない）なら倍精度浮動小数点数として高速に比較
+        if (c1.length < 15 && c2.length < 15 && !isBig1 && !isBig2) {
+            return Number(c1) === Number(c2);
+        }
+
+        // どちらかが15文字以上の場合：整数同士ならBigInt、小数を含むなら末尾0を正規化した文字列で厳密比較
+        const isInt1 = isIntString(c1) || isBig1;
+        const isInt2 = isIntString(c2) || isBig2;
+        if (isInt1 && isInt2) {
+            const b1 = BigInt(isBig1 ? c1.slice(0, -1) : c1);
+            const b2 = BigInt(isBig2 ? c2.slice(0, -1) : c2);
+            return b1 === b2;
+        }
+        return normalizeCasicDecimalString(c1) === normalizeCasicDecimalString(c2);
     }
     return toDisplayString(s1) === toDisplayString(s2);
 }

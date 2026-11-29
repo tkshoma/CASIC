@@ -452,7 +452,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         const n1Val = args[0];
         const n2Val = args.length >= 2 ? args[1] : 0;
         const n2 = Math.max(0, Math.trunc(parseCasicNumber(n2Val).num));
-        let rawStr = applyRoundingFunction('round', n1Val, String(n2));
+        let rawStr = applyRoundingFunction('round', n1Val, String(-n2));
         if (n2 > 0) {
             if (rawStr.indexOf('.') === -1) rawStr += '.';
             const decimalParts = rawStr.split('.');
@@ -557,6 +557,32 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         const x = parseCasicNumber(args[0]).num;
         const y = parseCasicNumber(args[1]).num;
         const deg = Math.atan2(y, x) * (180 / Math.PI);
+        return formatCleanMathResult(deg);
+    }
+    if (funcNameLower === 'dx') {
+        if (args.length < 1) throw new Error('dx関数には1つの引数（角度）が必要です');
+        return executeTrigFunction('sin', args[0]);
+    }
+    if (funcNameLower === 'dy') {
+        if (args.length < 1) throw new Error('dy関数には1つの引数（角度）が必要です');
+        return executeTrigFunction('cos', args[0]);
+    }
+    if (funcNameLower === 'angle') {
+        if (args.length < 2) throw new Error('angle関数には2つまたは4つの引数が必要です');
+        let dx = 0;
+        let dy = 0;
+        if (args.length >= 4) {
+            const x1 = parseCasicNumber(args[0]).num;
+            const y1 = parseCasicNumber(args[1]).num;
+            const x2 = parseCasicNumber(args[2]).num;
+            const y2 = parseCasicNumber(args[3]).num;
+            dx = x2 - x1;
+            dy = y2 - y1;
+        } else {
+            dx = parseCasicNumber(args[0]).num;
+            dy = parseCasicNumber(args[1]).num;
+        }
+        const deg = Math.atan2(dx, dy) * (180 / Math.PI);
         return formatCleanMathResult(deg);
     }
 
@@ -874,6 +900,14 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
             return "";
         }
     }
+    if (funcNameLower === 'file') {
+        if (args.length === 0) return "";
+        const filename = toDisplayString(args[0]);
+        if (typeof getImportedText === 'function') {
+            return getImportedText(filename);
+        }
+        return "";
+    }
     if (funcNameLower === 'at') {
         return executeAtFunction(argResults);
     }
@@ -950,18 +984,13 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         const keyStr = toDisplayString(args[1]);
         return Object.prototype.hasOwnProperty.call(dictObj, keyStr) ? "1" : "0";
     }
-    
-    // ★ ここで「辞書のキー一覧」と「押されているキー一覧」を統合して処理 ★
     if (funcNameLower === 'keys') {
         if (args.length === 0) {
-            const arr = [];
-            keyInputState.current.forEach(function(k) { arr.push(k); });
-            return arr;
+            return getActiveAhkKeysList();
         }
         const dictObj = resolveArgAsDict(argResults[0]);
         return Object.keys(dictObj);
     }
-    
     if (funcNameLower === 'json') {
         if (args.length === 0) return "{}";
         const dictObj = resolveArgAsDict(argResults[0]);
@@ -996,26 +1025,28 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         };
     }
 
-    // 10. 物理的入力の関数
+    // 10. 物理的入力の関数 (AutoHotkey v2 準拠)
     if (funcNameLower === 'key') {
         if (args.length < 1) return "0";
-        const kStr = toDisplayString(args[0]).toLowerCase();
-        return keyInputState.current.has(kStr) ? "1" : "0";
+        return isAhkKeyMatchedInSet(keyInputState.current, toDisplayString(args[0])) ? "1" : "0";
     }
     if (funcNameLower === 'key_down') {
         if (args.length < 1) return "0";
-        const kStr = toDisplayString(args[0]).toLowerCase();
-        return keyInputState.pressedSinceLastTick.has(kStr) ? "1" : "0";
+        return isAhkKeyMatchedInSet(keyInputState.pressedSinceLastTick, toDisplayString(args[0])) ? "1" : "0";
     }
     if (funcNameLower === 'key_up') {
         if (args.length < 1) return "0";
-        const kStr = toDisplayString(args[0]).toLowerCase();
-        return keyInputState.releasedSinceLastTick.has(kStr) ? "1" : "0";
+        return isAhkKeyMatchedInSet(keyInputState.releasedSinceLastTick, toDisplayString(args[0])) ? "1" : "0";
     }
 
-    // 11. その他の関数 (g_color, fps, tps)
+    // 11. その他の関数 (g_color, fps, tps, load)
     if (funcNameLower === 'g_color') {
-        return "#000000";
+        const x = (args.length >= 1 && cleanText(args[0]) !== '') ? parseCasicNumber(args[0]).num : 0;
+        const y = (args.length >= 2 && cleanText(args[1]) !== '') ? parseCasicNumber(args[1]).num : 0;
+        if (typeof casicCanvas !== 'undefined') {
+            return casicCanvas.getPixelColorHex(x, y);
+        }
+        return "#ffffff";
     }
     if (funcNameLower === 'fps') {
         const now = performance.now();
@@ -1035,6 +1066,11 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         const diff = now - state.lastTickTime;
         if (diff <= 0) return "0";
         return formatCleanMathResult(1000 / diff);
+    }
+    if (funcNameLower === 'load') {
+        if (args.length === 0) return "";
+        const keyStr = toDisplayString(args[0]);
+        return Object.prototype.hasOwnProperty.call(state.saveStore, keyStr) ? String(state.saveStore[keyStr]) : "";
     }
 
     // ユーザー定義関数の呼び出し

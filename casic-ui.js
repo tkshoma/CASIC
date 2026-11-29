@@ -15,10 +15,8 @@ let currentActiveTab = 'code';
 
 const editorUpdateCallbacks = {};
 
-// 実行中の非同期プロセスを管理する状態フラグ
 let isExecutionRunning = false;
 
-// UI上の実行ボタンを「■ 停止」状態に切り替える関数
 function setExecutionUIMode(isRunning) {
     isExecutionRunning = isRunning;
     const mainRunBtn = document.querySelector('.button-cluster-row button:first-child');
@@ -35,7 +33,6 @@ function setExecutionUIMode(isRunning) {
     }
 }
 
-// 停止リクエスト
 function abortCurrentExecution() {
     if (isExecutionRunning) {
         state.isAborting = true;
@@ -183,19 +180,6 @@ function saveEditorSettings() {
     } catch (e) {
     }
     applyEditorCssVars();
-}
-
-function ensureBracketSettingItemExists() {
-    if (document.getElementById('setting-auto-bracket')) return;
-    const parenChk = document.getElementById('setting-auto-paren');
-    if (!parenChk || !parenChk.parentElement || !parenChk.parentElement.parentElement) return;
-    const modalBody = parenChk.parentElement.parentElement;
-    const itemDiv = document.createElement('div');
-    itemDiv.className = 'setting-item';
-    itemDiv.innerHTML =
-        '<label for="setting-auto-bracket">「[」入力時の自動閉じ括弧「]」</label>' +
-        '<input type="checkbox" id="setting-auto-bracket" checked>';
-    modalBody.insertBefore(itemDiv, parenChk.parentElement.nextSibling);
 }
 
 function syncSettingsModalInputs() {
@@ -564,7 +548,7 @@ function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
             }
         }
 
-        if (rawCmd === 'if' || rawCmd === 'elseif' || rawCmd === 'while') {
+        if (rawCmd === 'if' || rawCmd === 'elseif' || rawCmd === 'while' || (rawCmd === 'else' && restAfterCmd.startsWith('('))) {
             const paren = extractParenHead(restAfterCmd);
             if (paren && paren.after) {
                 extractSymbolsFromStatement(paren.after, varMap, funcSet);
@@ -627,6 +611,8 @@ function collectCodeSymbols() {
     try {
         varMap.set('true', 'true');
         varMap.set('false', 'false');
+        varMap.set('mouse_x', 'mouse_x');
+        varMap.set('mouse_y', 'mouse_y');
         Object.keys(state.vars).forEach(function(k) { varMap.set(k.toLowerCase(), k); });
         Object.keys(state.arrays).forEach(function(k) { varMap.set(k.toLowerCase() + '[]', k + '[]'); });
         Object.keys(state.dicts).forEach(function(k) { varMap.set(k.toLowerCase() + '{}', k + '{}'); });
@@ -730,7 +716,7 @@ function analyzeCursorSuggestContext(text, cursorPos) {
         contextType = 'cmd';
     } else {
         const ctrlCheck = classifyControlLine(lineBeforeCursor.slice(stmtStartInLine, wordStartInLine));
-        if ((ctrlCheck.kind === 'if_multi' || ctrlCheck.kind === 'for_multi' || ctrlCheck.kind === 'while_multi' || ctrlCheck.kind === 'elseif' || ctrlCheck.kind === 'else') && ctrlCheck.inlineCode === '') {
+        if ((ctrlCheck.kind === 'if_multi' || ctrlCheck.kind === 'else_cond_multi' || ctrlCheck.kind === 'for_multi' || ctrlCheck.kind === 'while_multi' || ctrlCheck.kind === 'elseif' || ctrlCheck.kind === 'else') && ctrlCheck.inlineCode === '') {
             contextType = 'cmd';
         }
     }
@@ -765,7 +751,7 @@ function buildSuggestionsList(prefix, contextType) {
         });
 
         symbols.varMap.forEach(function(origName, lowerKey) {
-            if (lowerKey === 'true' || lowerKey === 'false') return;
+            if (lowerKey === 'true' || lowerKey === 'false' || lowerKey === 'mouse_x' || lowerKey === 'mouse_y') return;
             const pureKey = lowerKey.replace(/\[\]$/, '').replace(/\{\}$/, '');
             if (COMMAND_KEYWORDS.has(pureKey)) return;
             rawItems.push({
@@ -967,12 +953,12 @@ function analyzeBlockNestingForHighlight(lines) {
     for (let idx = 0; idx < lines.length; idx++) {
         const info = classifyControlLine(lines[idx]);
 
-        if (info.kind === 'if_multi' || info.kind === 'for_multi' || info.kind === 'while_multi' || info.kind === 'fun_multi') {
+        if (info.kind === 'if_multi' || info.kind === 'else_cond_multi' || info.kind === 'for_multi' || info.kind === 'while_multi' || info.kind === 'fun_multi') {
             const depth = stack.length;
             const groupId = nextGroupId++;
             const groupObj = {
                 groupId: groupId,
-                type: info.keyword,
+                type: info.kind === 'else_cond_multi' ? 'else_cond' : info.keyword,
                 depth: depth,
                 hasElse: false,
                 lines: [idx]
@@ -1166,13 +1152,13 @@ function highlightCasic(text, cursorPos = -1) {
 
                 isFirstWordInLine = false;
 
-                if (!isFollowedByAssign && COMMAND_KEYWORDS.has(lower) && (!isFollowedByParen || lower === 'if' || lower === 'elseif' || lower === 'for' || lower === 'while' || lower === 'break' || wasStmtStart)) {
+                if (!isFollowedByAssign && COMMAND_KEYWORDS.has(lower) && (!isFollowedByParen || lower === 'if' || lower === 'elseif' || lower === 'else' || lower === 'for' || lower === 'while' || lower === 'break' || lower === 'continue' || wasStmtStart)) {
                     result += '<span style="color: #569cd6; font-weight: bold;">' + escapeHtml(word) + '</span>';
                     isExprStart = true;
                 } else if (isFollowedByParen && (BUILTIN_FUNCTION_NAMES.has(lower) || Object.prototype.hasOwnProperty.call(state.functions, lower))) {
                     result += '<span style="color: #dcdcaa;">' + escapeHtml(word) + '</span>';
                     isExprStart = true;
-                } else if (lower === 'true' || lower === 'false' || lower === 'and' || lower === 'xor' || lower === 'or') {
+                } else if (lower === 'true' || lower === 'false' || lower === 'mouse_x' || lower === 'mouse_y' || lower === 'and' || lower === 'xor' || lower === 'or') {
                     result += '<span style="color: #4fc1ff;">' + escapeHtml(word) + '</span>';
                     isExprStart = (lower === 'and' || lower === 'xor' || lower === 'or');
                 } else if (word.startsWith('_')) {
@@ -1314,7 +1300,7 @@ function shouldAddExtraBlockIndent(lineBeforeCursor, lineAfterCursor) {
     if (afterUncommented !== '') return false;
 
     const info = classifyControlLine(lineBeforeCursor);
-    if (info.kind === 'if_multi' || info.kind === 'for_multi' || info.kind === 'while_multi' || info.kind === 'fun_multi') {
+    if (info.kind === 'if_multi' || info.kind === 'else_cond_multi' || info.kind === 'for_multi' || info.kind === 'while_multi' || info.kind === 'fun_multi') {
         return true;
     }
     if ((info.kind === 'elseif' || info.kind === 'else') && (!info.inlineCode || info.inlineCode === '')) {
@@ -1816,7 +1802,6 @@ function syncMainFunctions() {
     return allErrors;
 }
 
-// 実行を非同期関数（async function）でラップする
 async function runMainAsync() {
     if (isExecutionRunning) {
         abortCurrentExecution();
@@ -1831,7 +1816,7 @@ async function runMainAsync() {
         const funcErrs = syncMainFunctions();
         const code = document.getElementById('code').value;
         const res = await executeCasicCodeAsync(code, 1, false);
-        appendOutputAndErrors(res.output, funcErrs.concat(res.errors), true, 'All', res.warnings);
+        appendOutputAndErrors(res.output, funcErrs.concat(res.errors), false, 'All', res.warnings);
         if (typeof casicCanvas !== 'undefined') casicCanvas.flush();
     } catch (e) {
         appendCmdlineMessages(['実行エラー: ' + e.message], []);
@@ -1964,7 +1949,6 @@ function runCommandLineFromMain() {
     executeCommandLineStringAsync(inputEl.value);
 }
 
-// HTMLのonclick等から呼び出されるラッパー
 function runMain() { runMainAsync(); }
 function stepMain() { stepMainAsync(); }
 function runClickedLine(idx) { runClickedLineAsync(idx); }
@@ -2008,7 +1992,6 @@ function resetEngine() {
         abortCurrentExecution();
     }
     
-    // CanvasとAudioのリセット
     if (typeof casicCanvas !== 'undefined') casicCanvas.reset();
     if (typeof activeAudios !== 'undefined') {
         for (const k in activeAudios) activeAudios[k].pause();
@@ -2024,6 +2007,8 @@ function resetEngine() {
     state.outputTruncateWarned = false;
     state.forStates = {};
     state.inputPtr = 0;
+    state.customInputText = null;
+    state.isGameMode = false;
     state.rngSeed = null;
     state.stepEvaluateBranch = false;
     state.isStopped = false;
@@ -2101,29 +2086,26 @@ window.onload = function() {
     }
 
     document.getElementById('code').value = [
-        '# 新規追加機能のテスト',
-        'out "wait 1000..."',
-        'wait 1000',
-        'out "Done!"',
+        '# 新仕様テスト: continue / else(b) / dx, dy, angle / save, load',
+        'for(i, 5)',
+        '    if(i = 3) continue',
+        '    put i',
+        'end',
+        'out',
         '',
-        '# キーボード入力判定',
-        'out "Right Shift Pressed? : " & key("right_shift")',
-        'out "Keys: " & join(keys())',
+        'v = 5',
+        'else(v > 100)',
+        '    out "else(b) block: small"',
+        'end',
         '',
-        '# Fetchの非同期テスト (1秒くらいで変数に値が入る)',
-        'fetch(false) mytext, "https://example.com/"',
-        'out "Fetch sent (async). Check memory later."',
-        '',
-        '# tps() / fps() テスト',
-        'tick',
-        'wait 100',
-        'tick',
-        'out "TPS: " & tps()'
+        'out "dx(90)=" & dx(90) & " / angle(4,4)=" & angle(4,4)',
+        'save "score", 1200',
+        'out "saved score=" & load("score")',
+        'out "16桁比較: " & ("3.14159265351415926535" = "3.14159265351415926534")'
     ].join('\n');
 
     document.getElementById('cmdline-input').value = 'cont';
 
-    // 10万ループ（非同期なのでブラウザがフリーズしないかテスト用）
     document.getElementById('sub-code1').value = [
         'for(100000)',
         '    # 途中で「■ 停止」ボタンを押せば止まります',
@@ -2132,7 +2114,7 @@ window.onload = function() {
         'out "Count=" & a'
     ].join('\n');
 
-    document.getElementById('sub-code2').value = 'run 1:3';
+    document.getElementById('sub-code2').value = 'run 1:5';
 
     setupEditor('code', true, false);
     setupEditor('func-code', false, true);

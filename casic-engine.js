@@ -22,17 +22,12 @@ function handleActionTransition(action, lineIdx, lineNum, lineOutput, errors, la
         const targetLine = resolveBreakTargetLine(lineIdx, action.count, cfStructure, totalLines);
         return { output: lineOutput, errors: errors, nextLineIdx: targetLine, nextEvalBranch: false, halted: false, stopped: false };
     }
-    if (action.type === 'go') {
-        const dest = labelMap && labelMap[action.targetLabel];
-        if (!dest) {
-            errors.push('[Line ' + lineNum + '] 移動先の "to ' + action.targetLabel + '" が見つかりません');
-            return { output: lineOutput, errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-        }
-        return { output: lineOutput, errors: errors, nextLineIdx: dest.lineIdx, nextEvalBranch: false, halted: false, stopped: false };
+    if (action.type === 'continue') {
+        const targetLine = resolveContinueTargetLine(lineIdx, action.count, cfStructure, totalLines);
+        return { output: lineOutput, errors: errors, nextLineIdx: targetLine, nextEvalBranch: false, halted: false, stopped: false };
     }
     return { output: lineOutput, errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
 }
-
 
 // ==========================================
 // [同期] ユーザー定義関数実行エンジン (式内呼び出し用)
@@ -94,6 +89,14 @@ function executeStatementSync(stmtRaw, lineNum) {
             return { output: flushFunctionOutput(''), error: null, action: null };
         }
 
+        if (cmdLower === 'game' && (rest === '' || isSpaceChar(rest[0]) || rest[0] === '(')) {
+            executeGameCommand(rest);
+            return { output: flushFunctionOutput(''), error: null, action: null };
+        }
+        if (cmdLower === 'save' && (rest === '' || isSpaceChar(rest[0]) || rest[0] === '"' || rest[0] === "'" || rest[0] === '/' || rest[0] === '(')) {
+            executeSaveCommand(rest);
+            return { output: flushFunctionOutput(''), error: null, action: null };
+        }
         if (cmdLower === 'tick' && (rest === '' || isSpaceChar(rest[0]))) {
             if (restTrimmed !== '') return { output: '', error: 'tick命令に引数は指定できません', action: null };
             state.lastTickTime = performance.now();
@@ -144,6 +147,19 @@ function executeStatementSync(stmtRaw, lineNum) {
             return { output: preOut, error: null, action: null };
         }
 
+        if (cmdLower === 'else' && restTrimmed.startsWith('(')) {
+            const paren = extractParenHead(restTrimmed);
+            if (!paren) return { output: '', error: '[Line ' + lineNum + '] else(b)命令の条件括弧が正しくありません', action: null };
+            if (paren.after === '') return { output: '', error: null, action: null };
+            const condVal = evaluateExpression(paren.inside);
+            const preOut = flushFunctionOutput('');
+            if (!isCasicTruthy(condVal)) {
+                const subRes = executeInlineStatementsSync(paren.after, lineNum);
+                return { output: preOut + subRes.output, error: subRes.error, action: subRes.action };
+            }
+            return { output: preOut, error: null, action: null };
+        }
+
         if (cmdLower === 'for') {
             const paren = extractParenHead(restTrimmed);
             if (!paren) return { output: '', error: '[Line ' + lineNum + '] for命令の括弧が正しくありません', action: null };
@@ -159,6 +175,10 @@ function executeStatementSync(stmtRaw, lineNum) {
                     if (subRes.action.type === 'break') {
                         if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'break', count: subRes.action.count - 1 } };
                         break;
+                    }
+                    if (subRes.action.type === 'continue') {
+                        if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
+                        continue;
                     }
                     return { output: totalOut, error: null, action: subRes.action };
                 }
@@ -186,13 +206,17 @@ function executeStatementSync(stmtRaw, lineNum) {
                         if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'break', count: subRes.action.count - 1 } };
                         break;
                     }
+                    if (subRes.action.type === 'continue') {
+                        if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
+                        continue;
+                    }
                     return { output: totalOut, error: null, action: subRes.action };
                 }
             }
             return { output: totalOut, error: null, action: null };
         }
 
-        if (cmdLower === 'break') {
+        if (cmdLower === 'break' || cmdLower === 'continue') {
             let count = 1;
             if (restTrimmed !== '') {
                 const paren = extractParenHead(restTrimmed);
@@ -201,13 +225,14 @@ function executeStatementSync(stmtRaw, lineNum) {
                     count = Math.max(1, Math.round(parseCasicNumber(evaluateExpression(exprStr)).num));
                 }
             }
-            return { output: flushFunctionOutput(''), error: null, action: { type: 'break', count: count } };
+            return { output: flushFunctionOutput(''), error: null, action: { type: cmdLower, count: count } };
         }
 
         if (cmdLower === 'in') { executeInCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'charin') { executeCharinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'allin') { executeAllinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'resetin') { executeResetinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
+        if (cmdLower === 'filein') { executeFileinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         
         if (cmdLower === 'out' || cmdLower === 'put') {
             const outStr = executeOutputCommand(cmdLower, rest);
@@ -222,16 +247,6 @@ function executeStatementSync(stmtRaw, lineNum) {
         if (cmdLower === 'rename') { executeRenameCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'seed') { executeSeedCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         
-        if (cmdLower === 'to') {
-            const parsed = parseToLabelLiteral(restTrimmed, lineNum);
-            if (parsed.error) return { output: '', error: parsed.error, action: null };
-            return { output: '', error: null, action: null };
-        }
-        if (cmdLower === 'go') {
-            const target = evaluateGoTargetLabel(restTrimmed, lineNum);
-            if (target.error) return { output: flushFunctionOutput(''), error: target.error, action: null };
-            return { output: flushFunctionOutput(''), error: null, action: { type: 'go', targetLabel: target.label, lineNum: lineNum } };
-        }
         if (cmdLower === 'exit') {
             if (restTrimmed !== '') return { output: '', error: '[Line ' + lineNum + '] ' + rawCmdLower + '命令に引数は指定できません', action: null };
             return { output: '', error: null, action: { type: 'fin' } };
@@ -278,6 +293,16 @@ function executeLineWithControlFlowSync(lineIdx, lines, startLineOffset, labelMa
             return { output: lineOutput, errors: errors, nextLineIdx: branchDecision.nextLineIdx, nextEvalBranch: branchDecision.evaluateBranchOnNext, halted: false, stopped: false };
         }
 
+        if (info.kind === 'else_cond_multi') {
+            state.totalSteps++;
+            const condVal = evaluateExpression(info.condExpr);
+            lineOutput += flushFunctionOutput('');
+            if (isCasicTruthy(condVal)) {
+                return { output: lineOutput, errors: errors, nextLineIdx: info.block.endLine + 1, nextEvalBranch: false, halted: false, stopped: false };
+            }
+            return { output: lineOutput, errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
+        }
+
         if (info.kind === 'elseif' || info.kind === 'else') {
             state.totalSteps++;
             if (!info.block) return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
@@ -315,7 +340,7 @@ function executeLineWithControlFlowSync(lineIdx, lines, startLineOffset, labelMa
             state.totalSteps++;
             const blk = info.block;
             if (!blk) return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-            if (blk.type === 'if' || blk.type === 'fun') return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
+            if (blk.type === 'if' || blk.type === 'else_cond' || blk.type === 'fun') return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
             if (blk.type === 'for') {
                 const fState = state.forStates[blk.startLine];
                 if (fState && fState.current < fState.max) {
@@ -420,6 +445,7 @@ function invokeUserDefinedFunction(funcDef, argResults) {
         state.forStates = savedForStates;
     }
 }
+
 // ==========================================
 // 3. [非同期] メイン実行エンジン (wait 等に対応)
 // ==========================================
@@ -481,7 +507,6 @@ async function executeStatementAsync(stmtRaw, lineNum) {
 
         checkAbort();
 
-        // --- 描画・音声コマンドの割り込み ---
         if (['g_size', 'g_smooth', 'g_clear', 'g_line', 'g_poly', 'g_rect', 'g_circle', 'g_image', 'g_text', 'a_play', 'a_stop'].indexOf(cmdLower) !== -1) {
             if (typeof executeGraphicsOrAudioCommand === 'function') {
                 executeGraphicsOrAudioCommand(cmdLower, rest, lineNum);
@@ -489,11 +514,18 @@ async function executeStatementAsync(stmtRaw, lineNum) {
             return { output: flushFunctionOutput(''), error: null, action: null };
         }
 
+        if (cmdLower === 'game' && (rest === '' || isSpaceChar(rest[0]) || rest[0] === '(')) {
+            executeGameCommand(rest);
+            return { output: flushFunctionOutput(''), error: null, action: null };
+        }
+        if (cmdLower === 'save' && (rest === '' || isSpaceChar(rest[0]) || rest[0] === '"' || rest[0] === "'" || rest[0] === '/' || rest[0] === '(')) {
+            executeSaveCommand(rest);
+            return { output: flushFunctionOutput(''), error: null, action: null };
+        }
         if (cmdLower === 'tick' && (rest === '' || isSpaceChar(rest[0]))) {
             if (restTrimmed !== '') return { output: '', error: 'tick命令に引数は指定できません', action: null };
             state.lastTickTime = performance.now();
             resetKeyTickState();
-            // ★追加: tickの度にUI（出力とメモリ）を更新。出力バッファ自体はクリアしない。
             if (typeof renderMainOutputBox === 'function') renderMainOutputBox();
             if (typeof renderMemoryUI === 'function') renderMemoryUI();
             if (typeof syncPopupOutput === 'function') syncPopupOutput();
@@ -505,7 +537,6 @@ async function executeStatementAsync(stmtRaw, lineNum) {
             if (typeof casicCanvas !== 'undefined') casicCanvas.flush();
             return { output: flushFunctionOutput(''), error: null, action: null };
         }
-        
         if (cmdLower === 'fetch') {
             executeFetchCommand(rest);
             return { output: flushFunctionOutput(''), error: null, action: null };
@@ -562,7 +593,6 @@ async function executeStatementAsync(stmtRaw, lineNum) {
                 ms = Math.max(0, Math.trunc(parseCasicNumber(val).num));
             }
             if (!state.isStepMode) {
-                // ★追加: waitの前にUI（出力とメモリ）を更新して待機中も最新状態が見えるようにする
                 if (typeof renderMainOutputBox === 'function') renderMainOutputBox();
                 if (typeof renderMemoryUI === 'function') renderMemoryUI();
                 if (typeof syncPopupOutput === 'function') syncPopupOutput();
@@ -611,6 +641,19 @@ async function executeStatementAsync(stmtRaw, lineNum) {
             return { output: preOut, error: null, action: null };
         }
 
+        if (cmdLower === 'else' && restTrimmed.startsWith('(')) {
+            const paren = extractParenHead(restTrimmed);
+            if (!paren) return { output: '', error: '[Line ' + lineNum + '] else(b)命令の条件括弧が正しくありません', action: null };
+            if (paren.after === '') return { output: '', error: null, action: null };
+            const condVal = evaluateExpression(paren.inside);
+            const preOut = flushFunctionOutput('');
+            if (!isCasicTruthy(condVal)) {
+                const subRes = await executeInlineStatementsAsync(paren.after, lineNum);
+                return { output: preOut + subRes.output, error: subRes.error, action: subRes.action };
+            }
+            return { output: preOut, error: null, action: null };
+        }
+
         if (cmdLower === 'for') {
             const paren = extractParenHead(restTrimmed);
             if (!paren) return { output: '', error: '[Line ' + lineNum + '] for命令の括弧が正しくありません', action: null };
@@ -634,6 +677,12 @@ async function executeStatementAsync(stmtRaw, lineNum) {
                             return { output: totalOut, error: null, action: { type: 'break', count: subRes.action.count - 1 } };
                         }
                         break;
+                    }
+                    if (subRes.action.type === 'continue') {
+                        if (subRes.action.count > 1) {
+                            return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
+                        }
+                        continue;
                     }
                     return { output: totalOut, error: null, action: subRes.action };
                 }
@@ -667,13 +716,19 @@ async function executeStatementAsync(stmtRaw, lineNum) {
                         }
                         break;
                     }
+                    if (subRes.action.type === 'continue') {
+                        if (subRes.action.count > 1) {
+                            return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
+                        }
+                        continue;
+                    }
                     return { output: totalOut, error: null, action: subRes.action };
                 }
             }
             return { output: totalOut, error: null, action: null };
         }
 
-        if (cmdLower === 'break') {
+        if (cmdLower === 'break' || cmdLower === 'continue') {
             let count = 1;
             if (restTrimmed !== '') {
                 const paren = extractParenHead(restTrimmed);
@@ -683,21 +738,21 @@ async function executeStatementAsync(stmtRaw, lineNum) {
                     count = Math.max(1, Math.round(parsed.num));
                 }
             }
-            return { output: flushFunctionOutput(''), error: null, action: { type: 'break', count: count } };
+            return { output: flushFunctionOutput(''), error: null, action: { type: cmdLower, count: count } };
         }
 
         if (cmdLower === 'in') { executeInCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'charin') { executeCharinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'allin') { executeAllinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'resetin') { executeResetinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
+        if (cmdLower === 'filein') { executeFileinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         
         if (cmdLower === 'out' || cmdLower === 'put') {
             const outStr = executeOutputCommand(cmdLower, rest);
-            // ★変更: ここでは state.outputBuffer に追加するだけでなく、UIを更新する
-            state.outputBuffer += outStr;
+            state.outputBuffer += flushFunctionOutput(outStr);
             if (typeof renderMainOutputBox === 'function') renderMainOutputBox();
             if (typeof syncPopupOutput === 'function') syncPopupOutput();
-            return { output: flushFunctionOutput(''), error: null, action: null }; // output自体は空を返して呼び出し元での二重追加を防ぐ
+            return { output: '', error: null, action: null };
         }
         
         if (cmdLower === 'sort' || cmdLower === 'dsort' || cmdLower === 'rev') { executeSortOrRevCommand(cmdLower, rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
@@ -708,24 +763,6 @@ async function executeStatementAsync(stmtRaw, lineNum) {
         if (cmdLower === 'rename') { executeRenameCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'seed') { executeSeedCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         
-        if (cmdLower === 'to') {
-            const parsed = parseToLabelLiteral(restTrimmed, lineNum);
-            if (parsed.error) {
-                return { output: '', error: parsed.error, action: null };
-            }
-            return { output: '', error: null, action: null };
-        }
-        if (cmdLower === 'go') {
-            const target = evaluateGoTargetLabel(restTrimmed, lineNum);
-            if (target.error) {
-                return { output: flushFunctionOutput(''), error: target.error, action: null };
-            }
-            return {
-                output: flushFunctionOutput(''),
-                error: null,
-                action: { type: 'go', targetLabel: target.label, lineNum: lineNum }
-            };
-        }
         if (cmdLower === 'exit') {
             if (restTrimmed !== '') {
                 return {
@@ -738,7 +775,6 @@ async function executeStatementAsync(stmtRaw, lineNum) {
         }
 
         if (restTrimmed.startsWith('(') && Object.prototype.hasOwnProperty.call(state.functions, rawCmdLower)) {
-            // 式としての呼び出しは同期（wait不可）となる
             evaluateExpression(trimmed);
             return { output: flushFunctionOutput(''), error: null, action: null };
         }
@@ -846,6 +882,30 @@ async function executeLineWithControlFlowAsync(lineIdx, lines, startLineOffset, 
             };
         }
 
+        if (info.kind === 'else_cond_multi') {
+            state.totalSteps++;
+            const condVal = evaluateExpression(info.condExpr);
+            lineOutput += flushFunctionOutput('');
+            if (isCasicTruthy(condVal)) {
+                return {
+                    output: lineOutput,
+                    errors: errors,
+                    nextLineIdx: info.block.endLine + 1,
+                    nextEvalBranch: false,
+                    halted: false,
+                    stopped: false
+                };
+            }
+            return {
+                output: lineOutput,
+                errors: errors,
+                nextLineIdx: lineIdx + 1,
+                nextEvalBranch: false,
+                halted: false,
+                stopped: false
+            };
+        }
+
         if (info.kind === 'elseif' || info.kind === 'else') {
             state.totalSteps++;
             if (!info.block) {
@@ -941,7 +1001,7 @@ async function executeLineWithControlFlowAsync(lineIdx, lines, startLineOffset, 
             if (!blk) {
                 return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
             }
-            if (blk.type === 'if' || blk.type === 'fun') {
+            if (blk.type === 'if' || blk.type === 'else_cond' || blk.type === 'fun') {
                 return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
             }
             if (blk.type === 'for') {
@@ -1205,7 +1265,6 @@ async function executeCasicCodeAsync(rawCode, startLineOffset = 1, isSubOrCmd = 
     let allErrors = labelScan.errors.concat(cfStructure.errors);
     const labelMap = labelScan.labels;
 
-    // ★ localForStatesの切り替え処理を削除し、グローバルステートを直接参照 ★
     const MAX_LINE_TRANSITIONS = 100000;
     let transitions = 0;
     let lineIdx = 0;

@@ -19,6 +19,21 @@ const casicCanvas = (function() {
     let dragStartX = 0, dragStartY = 0, winStartX = 0, winStartY = 0;
     let isCanvasDragging = false;
 
+    function updateMouseCoordsFromEvent(e, targetCanvas) {
+        if (!targetCanvas || typeof keyInputState === 'undefined') return;
+        const rect = targetCanvas.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+
+        const relX = (e.clientX - rect.left) / rect.width;
+        const relY = (e.clientY - rect.top) / rect.height;
+
+        const casicX = Math.floor(relX * canvasWidth);
+        const casicY = Math.floor((1 - relY) * canvasHeight);
+
+        keyInputState.mouseX = Math.max(0, Math.min(canvasWidth, casicX));
+        keyInputState.mouseY = Math.max(0, Math.min(canvasHeight, casicY));
+    }
+
     function init() {
         windowEl = document.getElementById('canvas-floating-window');
         headerEl = document.getElementById('canvas-floating-header');
@@ -34,8 +49,19 @@ const casicCanvas = (function() {
         resetCanvasState();
 
         headerEl.addEventListener('pointerdown', function(e) { if (e.button !== 0 || isFullscreen) return; startDrag(e); });
-        canvasEl.addEventListener('pointerdown', function(e) { if (e.button !== 2 || isFullscreen) return; isCanvasDragging = true; startDrag(e); canvasEl.style.cursor = 'grabbing'; });
-        document.addEventListener('pointermove', onDragMove);
+        canvasEl.addEventListener('pointerdown', function(e) {
+            updateMouseCoordsFromEvent(e, canvasEl);
+            if (e.button !== 2 || isFullscreen) return;
+            isCanvasDragging = true;
+            startDrag(e);
+            canvasEl.style.cursor = 'grabbing';
+        });
+        document.addEventListener('pointermove', function(e) {
+            if (canvasEl && windowEl && !windowEl.classList.contains('hidden')) {
+                updateMouseCoordsFromEvent(e, canvasEl);
+            }
+            onDragMove(e);
+        });
         document.addEventListener('pointerup', onDragEnd);
         canvasEl.addEventListener('contextmenu', e => e.preventDefault());
 
@@ -120,18 +146,14 @@ const casicCanvas = (function() {
         
         canvasEl.style.transformOrigin = 'center center';
         canvasEl.style.transform = `scale(${scale})`;
-        
-        // CSSのscaleで拡大するため、元の物理サイズは維持する
         canvasEl.style.width = canvasWidth + 'px';
         canvasEl.style.height = canvasHeight + 'px';
     }
 
-    // ★新規追加: 解像度が10x10等の時に、UIが極小になって操作できなくなるのを防ぐ
     function updateVisualScale() {
         if (!canvasEl) return;
-        if (isFullscreen) return; // 全画面時はスケール変形が優先
+        if (isFullscreen) return;
         
-        // 少なくとも240pxの操作領域を確保
         const MIN_SIZE = 240;
         let displayW = canvasWidth;
         let displayH = canvasHeight;
@@ -146,7 +168,6 @@ const casicCanvas = (function() {
         canvasEl.style.height = displayH + 'px';
     }
 
-    // ★新規追加: ぼやけ対策 (Canvasサイズが小さい時、または g_smooth false の時はくっきり表示する)
     function updateImageRendering() {
         const isSmall = (canvasWidth <= 240 || canvasHeight <= 240);
         const renderStyle = (!isAntiAlias || isSmall) ? 'pixelated' : 'auto';
@@ -154,7 +175,6 @@ const casicCanvas = (function() {
         if (canvasEl) {
             canvasEl.style.imageRendering = renderStyle;
         }
-        // 別窓側のキャンバスにも適用
         if (typeof popupWindows !== 'undefined' && popupWindows.canvas && !popupWindows.canvas.closed) {
             const pCanv = popupWindows.canvas.document.getElementById('popup-canvas');
             if (pCanv) pCanv.style.imageRendering = renderStyle;
@@ -215,9 +235,9 @@ const casicCanvas = (function() {
     function transformY(casicY) { return canvasHeight - casicY; }
 
     function getPixelColorHex(x, y) {
-        if (!offCtx) return "#ffffff"; // デフォルトを白に修正
+        if (!offCtx) return "#ffffff";
         const cx = Math.trunc(x);
-        const cy = Math.trunc(transformY(y));
+        const cy = Math.trunc(canvasHeight - 1 - y);
         if (cx < 0 || cx >= canvasWidth || cy < 0 || cy >= canvasHeight) return "#ffffff";
         
         const pixel = offCtx.getImageData(cx, cy, 1, 1).data;
@@ -237,5 +257,4 @@ const casicCanvas = (function() {
     };
 })();
 
-// DOM構築後に初期化
 window.addEventListener('DOMContentLoaded', casicCanvas.init);
