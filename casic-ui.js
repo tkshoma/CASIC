@@ -548,7 +548,7 @@ function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
             }
         }
 
-        if (rawCmd === 'if' || rawCmd === 'elseif' || rawCmd === 'while' || (rawCmd === 'else' && restAfterCmd.startsWith('('))) {
+        if (rawCmd === 'if' || rawCmd === 'elseif' || rawCmd === 'while' || rawCmd === 'after' || (rawCmd === 'else' && restAfterCmd.startsWith('('))) {
             const paren = extractParenHead(restAfterCmd);
             if (paren && paren.after) {
                 extractSymbolsFromStatement(paren.after, varMap, funcSet);
@@ -558,6 +558,18 @@ function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
 
         if (rawCmd === 'else' && restAfterCmd !== '' && matchAssignmentOp(restAfterCmd) === null) {
             extractSymbolsFromStatement(restAfterCmd, varMap, funcSet);
+            return;
+        }
+
+        if (normCmd === 'watch' && matchAssignmentOp(restAfterCmd) === null && !restAfterCmd.startsWith('[')) {
+            const parsedWatch = parseCommandOptionAndTarget(restAfterCmd);
+            const watchTargets = splitCommandTargetArgs(parsedWatch.targetStr);
+            for (let wIdx = 0; wIdx < watchTargets.length; wIdx++) {
+                const vName = cleanText(watchTargets[wIdx]);
+                if (isValidVarIdentifier(vName)) {
+                    varMap.set(vName.toLowerCase(), vName);
+                }
+            }
             return;
         }
 
@@ -613,6 +625,7 @@ function collectCodeSymbols() {
         varMap.set('false', 'false');
         varMap.set('mouse_x', 'mouse_x');
         varMap.set('mouse_y', 'mouse_y');
+        varMap.set('mouse_wheel', 'mouse_wheel');
         Object.keys(state.vars).forEach(function(k) { varMap.set(k.toLowerCase(), k); });
         Object.keys(state.arrays).forEach(function(k) { varMap.set(k.toLowerCase() + '[]', k + '[]'); });
         Object.keys(state.dicts).forEach(function(k) { varMap.set(k.toLowerCase() + '{}', k + '{}'); });
@@ -716,7 +729,7 @@ function analyzeCursorSuggestContext(text, cursorPos) {
         contextType = 'cmd';
     } else {
         const ctrlCheck = classifyControlLine(lineBeforeCursor.slice(stmtStartInLine, wordStartInLine));
-        if ((ctrlCheck.kind === 'if_multi' || ctrlCheck.kind === 'else_cond_multi' || ctrlCheck.kind === 'for_multi' || ctrlCheck.kind === 'while_multi' || ctrlCheck.kind === 'elseif' || ctrlCheck.kind === 'else') && ctrlCheck.inlineCode === '') {
+        if ((ctrlCheck.kind === 'if_multi' || ctrlCheck.kind === 'else_cond_multi' || ctrlCheck.kind === 'for_multi' || ctrlCheck.kind === 'while_multi' || ctrlCheck.kind === 'after_multi' || ctrlCheck.kind === 'elseif' || ctrlCheck.kind === 'else') && ctrlCheck.inlineCode === '') {
             contextType = 'cmd';
         }
     }
@@ -751,7 +764,7 @@ function buildSuggestionsList(prefix, contextType) {
         });
 
         symbols.varMap.forEach(function(origName, lowerKey) {
-            if (lowerKey === 'true' || lowerKey === 'false' || lowerKey === 'mouse_x' || lowerKey === 'mouse_y') return;
+            if (lowerKey === 'true' || lowerKey === 'false' || lowerKey === 'mouse_x' || lowerKey === 'mouse_y' || lowerKey === 'mouse_wheel') return;
             const pureKey = lowerKey.replace(/\[\]$/, '').replace(/\{\}$/, '');
             if (COMMAND_KEYWORDS.has(pureKey)) return;
             rawItems.push({
@@ -953,7 +966,7 @@ function analyzeBlockNestingForHighlight(lines) {
     for (let idx = 0; idx < lines.length; idx++) {
         const info = classifyControlLine(lines[idx]);
 
-        if (info.kind === 'if_multi' || info.kind === 'else_cond_multi' || info.kind === 'for_multi' || info.kind === 'while_multi' || info.kind === 'fun_multi') {
+        if (info.kind === 'if_multi' || info.kind === 'else_cond_multi' || info.kind === 'for_multi' || info.kind === 'while_multi' || info.kind === 'after_multi' || info.kind === 'fun_multi') {
             const depth = stack.length;
             const groupId = nextGroupId++;
             const groupObj = {
@@ -1152,13 +1165,13 @@ function highlightCasic(text, cursorPos = -1) {
 
                 isFirstWordInLine = false;
 
-                if (!isFollowedByAssign && COMMAND_KEYWORDS.has(lower) && (!isFollowedByParen || lower === 'if' || lower === 'elseif' || lower === 'else' || lower === 'for' || lower === 'while' || lower === 'break' || lower === 'continue' || wasStmtStart)) {
+                if (!isFollowedByAssign && COMMAND_KEYWORDS.has(lower) && (!isFollowedByParen || lower === 'if' || lower === 'elseif' || lower === 'else' || lower === 'for' || lower === 'while' || lower === 'after' || lower === 'break' || lower === 'continue' || wasStmtStart)) {
                     result += '<span style="color: #569cd6; font-weight: bold;">' + escapeHtml(word) + '</span>';
                     isExprStart = true;
                 } else if (isFollowedByParen && (BUILTIN_FUNCTION_NAMES.has(lower) || Object.prototype.hasOwnProperty.call(state.functions, lower))) {
                     result += '<span style="color: #dcdcaa;">' + escapeHtml(word) + '</span>';
                     isExprStart = true;
-                } else if (lower === 'true' || lower === 'false' || lower === 'mouse_x' || lower === 'mouse_y' || lower === 'and' || lower === 'xor' || lower === 'or') {
+                } else if (lower === 'true' || lower === 'false' || lower === 'mouse_x' || lower === 'mouse_y' || lower === 'mouse_wheel' || lower === 'and' || lower === 'xor' || lower === 'or') {
                     result += '<span style="color: #4fc1ff;">' + escapeHtml(word) + '</span>';
                     isExprStart = (lower === 'and' || lower === 'xor' || lower === 'or');
                 } else if (word.startsWith('_')) {
@@ -1300,7 +1313,7 @@ function shouldAddExtraBlockIndent(lineBeforeCursor, lineAfterCursor) {
     if (afterUncommented !== '') return false;
 
     const info = classifyControlLine(lineBeforeCursor);
-    if (info.kind === 'if_multi' || info.kind === 'else_cond_multi' || info.kind === 'for_multi' || info.kind === 'while_multi' || info.kind === 'fun_multi') {
+    if (info.kind === 'if_multi' || info.kind === 'else_cond_multi' || info.kind === 'for_multi' || info.kind === 'while_multi' || info.kind === 'after_multi' || info.kind === 'fun_multi') {
         return true;
     }
     if ((info.kind === 'elseif' || info.kind === 'else') && (!info.inlineCode || info.inlineCode === '')) {
@@ -1994,7 +2007,18 @@ function resetEngine() {
     
     if (typeof casicCanvas !== 'undefined') casicCanvas.reset();
     if (typeof activeAudios !== 'undefined') {
-        for (const k in activeAudios) activeAudios[k].pause();
+        if (Array.isArray(activeAudios._list)) {
+            for (let i = 0; i < activeAudios._list.length; i++) activeAudios._list[i].audio.pause();
+            activeAudios._list = [];
+        }
+        for (const k in activeAudios) {
+            if (k !== '_list' && activeAudios[k] && typeof activeAudios[k].pause === 'function') {
+                activeAudios[k].pause();
+            }
+        }
+    }
+    if (typeof resetKeyTickState === 'function') {
+        resetKeyTickState();
     }
     
     state.vars = {};
@@ -2006,6 +2030,9 @@ function resetEngine() {
     state.outputBuffer = '';
     state.outputTruncateWarned = false;
     state.forStates = {};
+    state.afterTasks = [];
+    state.watchedVars = {};
+    state.asyncTempVars = {};
     state.inputPtr = 0;
     state.customInputText = null;
     state.isGameMode = false;
@@ -2072,37 +2099,10 @@ window.onload = function() {
 
     const funcCodeEl = document.getElementById('func-code');
     if (funcCodeEl) {
-        funcCodeEl.value = [
-            '# ユーザー定義関数（このタブでは fun の定義のみ記述できます）',
-            'fun calc_score(x, y) return x * 5 + y * 2',
-            '',
-            'fun sum_to(n)',
-            '    for(_i, n)',
-            '        _ans += _i',
-            '    end',
-            '    return _ans',
-            'end'
-        ].join('\n');
+        funcCodeEl.value = '';
     }
 
-    document.getElementById('code').value = [
-        '# 新仕様テスト: continue / else(b) / dx, dy, angle / save, load',
-        'for(i, 5)',
-        '    if(i = 3) continue',
-        '    put i',
-        'end',
-        'out',
-        '',
-        'v = 5',
-        'else(v > 100)',
-        '    out "else(b) block: small"',
-        'end',
-        '',
-        'out "dx(90)=" & dx(90) & " / angle(4,4)=" & angle(4,4)',
-        'save "score", 1200',
-        'out "saved score=" & load("score")',
-        'out "16桁比較: " & ("3.14159265351415926535" = "3.14159265351415926534")'
-    ].join('\n');
+    document.getElementById('code').value = '';
 
     document.getElementById('cmdline-input').value = 'cont';
 

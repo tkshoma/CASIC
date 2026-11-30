@@ -407,6 +407,23 @@ function executeBinarySearchFunction(targetArr, x, opStr) {
     throw new Error('bs関数の第3引数（不等号）には ">=", ">", "<=", "<" のいずれかを指定してください');
 }
 
+function resolveWatchedVarEntry(argRes, funcName) {
+    if (!argRes) {
+        throw new Error(funcName + '関数には変数を指定してください');
+    }
+    const rawName = argRes.identName ? cleanText(argRes.identName) : cleanText(toDisplayString(argRes.value));
+    if (!rawName || !isValidVarIdentifier(rawName)) {
+        throw new Error(funcName + '関数には有効な変数名を指定してください');
+    }
+    const key = rawName.toLowerCase();
+    const curVal = getVar(key);
+    if (!Object.prototype.hasOwnProperty.call(state.watchedVars, key)) {
+        state.warnings.push('[警告] 変数 "' + rawName + '" はwatch命令で追跡されていないため、' + funcName + '() の呼び出し時点から追跡を開始しました');
+        state.watchedVars[key] = { prevVal: curVal };
+    }
+    return { key: key, prevVal: state.watchedVars[key].prevVal, curVal: curVal };
+}
+
 function callBuiltinFunction(rawFuncNameLower, argResults) {
     const funcNameLower = normalizeFunctionName(rawFuncNameLower);
     const args = argResults.map(function(r) { return r.value; });
@@ -677,7 +694,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         return computeSha256Hex(sKey);
     }
 
-    // 5. 型変換・評価の関数
+    // 5. 型変換の関数
     if (funcNameLower === 'str') {
         return args.length > 0 ? toDisplayString(args[0]) : "";
     }
@@ -690,11 +707,6 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         if (args.length === 0) return "0";
         const p = parseCasicNumber(args[0]);
         return p.kind === 'float' ? formatFloatStorage(p.num) : String(Math.trunc(p.num));
-    }
-    if (funcNameLower === 'eval') {
-        if (args.length === 0) return "";
-        const codeExpr = toDisplayString(args[0]);
-        return evaluateExpression(codeExpr);
     }
 
     // 6 & 7. 文字列・配列共通 & 文字列の関数
@@ -1039,7 +1051,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         return isAhkKeyMatchedInSet(keyInputState.releasedSinceLastTick, toDisplayString(args[0])) ? "1" : "0";
     }
 
-    // 11. その他の関数 (g_color, fps, tps, load)
+    // 11. その他の関数 (g_color, fps, tps, load, prev, changed)
     if (funcNameLower === 'g_color') {
         const x = (args.length >= 1 && cleanText(args[0]) !== '') ? parseCasicNumber(args[0]).num : 0;
         const y = (args.length >= 2 && cleanText(args[1]) !== '') ? parseCasicNumber(args[1]).num : 0;
@@ -1071,6 +1083,14 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         if (args.length === 0) return "";
         const keyStr = toDisplayString(args[0]);
         return Object.prototype.hasOwnProperty.call(state.saveStore, keyStr) ? String(state.saveStore[keyStr]) : "";
+    }
+    if (funcNameLower === 'prev') {
+        const info = resolveWatchedVarEntry(argResults[0], 'prev');
+        return info.prevVal;
+    }
+    if (funcNameLower === 'changed') {
+        const info = resolveWatchedVarEntry(argResults[0], 'changed');
+        return areCasicValuesEqual(info.prevVal, info.curVal) ? "0" : "1";
     }
 
     // ユーザー定義関数の呼び出し

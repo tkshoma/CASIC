@@ -171,11 +171,11 @@ const keyInputState = {
     releasedSinceLastTick: new Set(),
     activeWheels: new Set(),
     mouseX: 0,
-    mouseY: 0
+    mouseY: 0,
+    mouseWheel: 0
 };
 
 function getCasicKeyName(eKey, eCode) {
-    // 修飾キー（左右区別）
     if (eCode === 'ShiftLeft') return 'lshift';
     if (eCode === 'ShiftRight') return 'rshift';
     if (eCode === 'ControlLeft') return 'lctrl';
@@ -185,13 +185,11 @@ function getCasicKeyName(eKey, eCode) {
     if (eCode === 'MetaLeft') return 'lwin';
     if (eCode === 'MetaRight') return 'rwin';
 
-    // 矢印キー (AHK: Up, Down, Left, Right)
     if (eCode === 'ArrowUp' || eKey === 'ArrowUp') return 'up';
     if (eCode === 'ArrowDown' || eKey === 'ArrowDown') return 'down';
     if (eCode === 'ArrowLeft' || eKey === 'ArrowLeft') return 'left';
     if (eCode === 'ArrowRight' || eKey === 'ArrowRight') return 'right';
 
-    // テンキー (AHK: Numpad0~Numpad9, NumpadAdd等)
     if (eCode && eCode.startsWith('Numpad')) {
         if (eCode === 'NumpadEnter') return 'numpadenter';
         if (eCode === 'NumpadDivide') return 'numpaddiv';
@@ -214,7 +212,6 @@ function getCasicKeyName(eKey, eCode) {
         }
     }
 
-    // ファンクションキー (F1~F24)
     if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(eKey)) {
         return eKey.toLowerCase();
     }
@@ -347,11 +344,18 @@ window.addEventListener('wheel', function(e) {
         keyInputState.pressedSinceLastTick.add(wName);
         keyInputState.activeWheels.add(wName);
     }
+
+    if (e.deltaY !== 0) {
+        const rawUp = -e.deltaY;
+        const step = (Math.abs(rawUp) >= 50) ? Math.round(rawUp / 100) : Math.sign(rawUp);
+        keyInputState.mouseWheel += (step !== 0 ? step : Math.sign(rawUp));
+    }
 }, { passive: true });
 
 function resetKeyTickState() {
     keyInputState.pressedSinceLastTick.clear();
     keyInputState.releasedSinceLastTick.clear();
+    keyInputState.mouseWheel = 0;
     if (keyInputState.activeWheels.size > 0) {
         keyInputState.activeWheels.forEach(function(w) {
             keyInputState.current.delete(w);
@@ -372,6 +376,9 @@ const state = {
     callStack: [],
     funcOutputBuffer: '',
     forStates: {},
+    afterTasks: [],
+    watchedVars: {},
+    asyncTempVars: {},
     inputPtr: 0,
     customInputText: null,
     isGameMode: false,
@@ -410,9 +417,9 @@ function normalizeFunctionName(funcNameLower) {
 const COMMAND_KEYWORDS = new Set([
     'out', 'print', 'put',
     'in', 'charin', 'allin', 'resetin', 'filein',
-    'if', 'elseif', 'else', 'end', 'for', 'while', 'break', 'continue',
+    'if', 'elseif', 'else', 'end', 'for', 'while', 'after', 'cancel', 'break', 'continue',
     'fin', 'exit',
-    'sort', 'dsort', 'rev', 'replace',
+    'sort', 'dsort', 'rev', 'replace', 'watch',
     'push', 'ins', 'add', 'del', 'clear', 'uniq',
     'seed', 'rename', 'stop', 'return', 'fun', 'wait', 'js',
     'tick', 'frame', 'fetch', 'save', 'game',
@@ -431,7 +438,7 @@ const BUILTIN_FUNCTION_NAMES = new Set([
     'band', 'bor', 'bxor', 'bnot',
     'rand', 'rand.', 'hrand', 'hrand.',
     'hash', 'md5', 'sha256',
-    'big', 'num', 'str', 'eval',
+    'big', 'num', 'str',
     'chr', 'ord', 'uni',
     'len', 'rev', 'sort', 'dsort',
     'find', 'count', 'replace',
@@ -444,7 +451,7 @@ const BUILTIN_FUNCTION_NAMES = new Set([
     'g_shape', 'g_image', 'g_text', 'g_color',
     'a_sound',
     'key', 'key_up', 'key_down',
-    'fps', 'tps', 'load'
+    'fps', 'tps', 'load', 'prev', 'changed'
 ]);
 
 const ASSIGN_OPS = ['/.=', '+=', '-=', '&=', '*=', '/=', '%=', '='];
@@ -474,11 +481,15 @@ function resolveVarScope(rawName) {
 
 function getVar(name) {
     const key = cleanText(name).toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(state.asyncTempVars, key)) {
+        return state.asyncTempVars[key];
+    }
     if (key === 'true') return "1";
     if (key === 'false') return "0";
     if (state.isGameMode) {
         if (key === 'mouse_x') return String(keyInputState.mouseX);
         if (key === 'mouse_y') return String(keyInputState.mouseY);
+        if (key === 'mouse_wheel') return String(keyInputState.mouseWheel);
     }
     const scope = resolveVarScope(key);
     if (scope.isLocal) {
@@ -490,7 +501,7 @@ function getVar(name) {
 function setVar(name, val) {
     const key = cleanText(name).toLowerCase();
     if (key === 'true' || key === 'false') return;
-    if (state.isGameMode && (key === 'mouse_x' || key === 'mouse_y')) return;
+    if (state.isGameMode && (key === 'mouse_x' || key === 'mouse_y' || key === 'mouse_wheel')) return;
     const scope = resolveVarScope(key);
     if (scope.isLocal) {
         scope.frame.locals[scope.key] = String(val);

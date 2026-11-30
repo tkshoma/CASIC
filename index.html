@@ -19,6 +19,7 @@
                 <button id="tab-btn-func" class="vtab-btn" onclick="switchVirtualTab('func')">関数</button>
                 <button id="tab-btn-import" class="vtab-btn" onclick="switchVirtualTab('import')">インポート</button>
                 <button id="tab-btn-settings" class="vtab-btn" onclick="switchVirtualTab('settings')">設定</button>
+                <button id="tab-btn-js" class="vtab-btn" onclick="switchVirtualTab('js')">⚡ JS変換</button>
             </div>
             <!-- Canvas表示切り替えボタン（右端） -->
             <button class="small-tool-btn" style="padding: 4px 12px; font-weight: bold; background-color: #007acc;" onclick="casicCanvas.toggleVisibility()">🎨 Canvas表示</button>
@@ -44,6 +45,7 @@
                                 <button class="small-tool-btn" onclick="toggleReplaceBar('code')" title="検索と置換 (Ctrl+F / Ctrl+H)">置換</button>
                                 <button id="btn-code-fullscreen" class="small-tool-btn" onclick="toggleCodeFullscreen()" title="タブ内でCode欄を全画面拡大/解除 (F11 / Esc)">全画面</button>
                                 <button class="small-tool-btn" onclick="openPopupWindow('code')" title="コードを別ウィンドウで開く">別窓</button>
+                                <button class="small-tool-btn run-mini-btn" onclick="switchVirtualTab('js')" title="JavaScriptにトランスコンパイル">JS変換</button>
                             </div>
                         </div>
 
@@ -335,10 +337,30 @@
                 </div>
             </div>
 
+            <!-- ⑤ JSトランスコンパイル画面タブ -->
+            <div id="tab-pane-js" class="tab-pane hidden">
+                <div class="func-tab-layout">
+                    <div class="pane-header" style="background:#252526; padding:8px 12px; border:1px solid #3c3c3c; border-radius:6px;">
+                        <h3>JavaScript トランスコンパイル <span style="font-size:12px; font-weight:normal; color:#888;">(変数:_v_ / 配列:_a_ / 辞書:_d_ / 関数:_f_ / ローカル・引数:_l_)</span></h3>
+                        <div class="header-actions" style="gap:10px;">
+                            <label style="font-size:12px; color:#ccc; display:inline-flex; align-items:center; gap:4px; cursor:pointer; user-select:none;">
+                                <input type="checkbox" id="js-include-runtime" checked onchange="refreshTranspiledJsUI()">
+                                ランタイムを含める (AtCoder / Node.js 単体実行用)
+                            </label>
+                            <span id="js-transpile-status" style="font-size:12px; color:#4ec9b0; font-weight:bold;"></span>
+                            <button class="small-tool-btn" onclick="refreshTranspiledJsUI()">🔄 再変換</button>
+                            <button class="small-tool-btn run-mini-btn" style="padding:4px 12px; font-size:12px;" onclick="copyTranspiledJs()">📋 JSをコピー</button>
+                            <button class="small-tool-btn" style="padding:4px 10px; font-size:12px;" onclick="downloadTranspiledJs()">💾 .js保存</button>
+                        </div>
+                    </div>
+                    <textarea id="js-transpile-output" readonly spellcheck="false" style="flex:1; width:100%; resize:none; background:#1e1e1e; color:#d4d4d4; border:1px solid #444; border-radius:4px; padding:14px; box-sizing:border-box; font-family:var(--vscode-font); font-size:14px; line-height:1.5; outline:none; white-space:pre; overflow:auto;"></textarea>
+                </div>
+            </div>
+
         </div>
     </div>
 
-<!-- Canvas フローティングウィンドウ -->
+    <!-- Canvas フローティングウィンドウ -->
     <div id="canvas-floating-window" class="floating-window hidden">
         <div id="canvas-floating-header" class="floating-header">
             <span id="canvas-title">Canvas (480x360)</span>
@@ -354,17 +376,17 @@
     </div>
 
     <!-- 分割されたJSファイルを順番に読み込む -->
-<!-- 分割されたJSファイルを順番に読み込む -->
     <script src="casic-core.js"></script>
     <script src="casic-math.js"></script>
     <script src="casic-expr.js"></script>
     <script src="casic-funcs.js"></script>
     <script src="casic-cmd.js"></script>
-    <script src="casic-flow.js"></script> <!-- ★これを追加★ -->
+    <script src="casic-flow.js"></script>
     <script src="casic-engine.js"></script>
     <script src="casic-assets.js"></script>
     <script src="casic-canvas.js"></script>
     <script src="casic-popup.js"></script>
     <script src="casic-ui.js"></script>
+    <script src="casic-transpile.js"></script>
 </body>
 </html>

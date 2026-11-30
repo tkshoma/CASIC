@@ -79,10 +79,10 @@ function classifyControlLine(rawLine) {
         };
     }
 
-    if (kw === 'if' || kw === 'for' || kw === 'while') {
+    if (kw === 'if' || kw === 'for' || kw === 'while' || kw === 'after') {
         const paren = extractParenHead(rest);
         if (!paren) {
-            return { kind: 'error', keyword: kw, message: kw + '命令の後に正しい (条件) がありません' };
+            return { kind: 'error', keyword: kw, message: kw + '命令の後に正しい (条件/引数) がありません' };
         }
         const isSingleLine = (paren.after !== '');
         return {
@@ -107,7 +107,6 @@ function classifyControlLine(rawLine) {
     }
 
     if (kw === 'else') {
-        // else(b) 形式（if(not(b)) と同じ独立した条件分岐命令）
         if (rest.startsWith('(')) {
             const paren = extractParenHead(rest);
             if (!paren) {
@@ -226,6 +225,15 @@ function buildControlFlowStructure(lines, startLineOffset = 1, registerFunctions
             };
             info.block = block;
             stack.push(block);
+        } else if (info.kind === 'after_multi') {
+            const block = {
+                type: 'after',
+                startLine: idx,
+                condExpr: info.condExpr,
+                endLine: lines.length
+            };
+            info.block = block;
+            stack.push(block);
         } else if (info.kind === 'elseif') {
             const top = stack.length > 0 ? stack[stack.length - 1] : null;
             if (!top || top.type !== 'if') {
@@ -262,7 +270,7 @@ function buildControlFlowStructure(lines, startLineOffset = 1, registerFunctions
         } else if (info.kind === 'end') {
             const top = stack.length > 0 ? stack.pop() : null;
             if (!top) {
-                errors.push('[Line ' + lineNum + '] 対応するif, else(b), for, while, funがない余分なendがあります');
+                errors.push('[Line ' + lineNum + '] 対応するif, else(b), for, while, after, funがない余分なendがあります');
             } else {
                 top.endLine = idx;
                 info.block = top;
@@ -326,6 +334,21 @@ function parseForSpecAndEvaluateCount(condExpr, lineNum) {
     return { varName: varName, count: count };
 }
 
+function parseAfterSpecAndEvaluate(condExpr) {
+    const parts = splitTopLevelComma(condExpr);
+    if (parts.length === 0 || cleanText(parts[0]) === '') {
+        throw new Error('after命令にはtick回数nを指定してください: after(n, [s])');
+    }
+    const rawCount = evaluateExpression(parts[0]);
+    const parsed = parseCasicNumber(rawCount);
+    const ticks = Math.max(1, Math.round(parsed.num));
+    let taskName = '';
+    if (parts.length >= 2 && cleanText(parts[1]) !== '') {
+        taskName = toDisplayString(evaluateExpression(parts[1]));
+    }
+    return { ticks: ticks, name: taskName };
+}
+
 function resolveBreakTargetLine(lineIdx, count, cfStructure, totalLines) {
     const enclosing = cfStructure.enclosingByLine[lineIdx] || [];
     const breakable = enclosing.filter(function(b) {
@@ -351,7 +374,6 @@ function resolveContinueTargetLine(lineIdx, count, cfStructure, totalLines) {
         return totalLines;
     }
     const targetIdx = Math.max(0, loops.length - count);
-    // 内側のforループを飛び越えて外側のループをcontinueする場合、内側のforStateをリセット
     for (let i = loops.length - 1; i > targetIdx; i--) {
         if (loops[i].type === 'for') {
             delete state.forStates[loops[i].startLine];

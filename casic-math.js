@@ -190,41 +190,77 @@ function computeSha256Hex(str) {
 }
 
 // ==========================================
-// 2. 数値解釈・四則演算・比較・ソート比較
+// 2. 数値解釈（BigInt遅延評価）・四則演算・比較・ソート比較
 // ==========================================
 
+class CasicParsedNumber {
+    constructor(kind, rank, num, big, rawStr, isValidNum) {
+        this.kind = kind;
+        this.rank = rank;
+        this.num = num;
+        this._big = big;
+        this._raw = rawStr;
+        this.isValidNum = isValidNum;
+    }
+    get big() {
+        if (this._big !== null) return this._big;
+        if (this.kind === 'int') {
+            this._big = (this._raw !== null && this._raw.length > 15)
+                ? BigInt(this._raw)
+                : BigInt(Math.trunc(this.num));
+            return this._big;
+        }
+        if (this.kind === 'float') {
+            this._big = Number.isFinite(this.num) ? BigInt(Math.trunc(this.num)) : 0n;
+            return this._big;
+        }
+        this._big = 0n;
+        return 0n;
+    }
+}
+
+const PARSED_ZERO_INVALID = new CasicParsedNumber('int', 1, 0, 0n, null, false);
+const PARSED_ZERO_VALID = new CasicParsedNumber('int', 1, 0, 0n, '0', true);
+const PARSED_ONE_VALID = new CasicParsedNumber('int', 1, 1, 1n, '1', true);
+
 function parseCasicNumber(rawVal) {
+    if (rawVal === '0' || rawVal === 0) return PARSED_ZERO_VALID;
+    if (rawVal === '1' || rawVal === 1) return PARSED_ONE_VALID;
+    if (rawVal === '') return PARSED_ZERO_INVALID;
     if (Array.isArray(rawVal) || isPlainDictObject(rawVal)) {
-        return { kind: 'int', rank: 1, num: 0, big: 0n, isValidNum: false };
+        return PARSED_ZERO_INVALID;
     }
+
     const s = cleanText(rawVal);
-    if (s.toLowerCase() === 'true') {
-        return { kind: 'int', rank: 1, num: 1, big: 1n, isValidNum: true };
+    if (s === '') return PARSED_ZERO_INVALID;
+    if (s === '0') return PARSED_ZERO_VALID;
+    if (s === '1') return PARSED_ONE_VALID;
+
+    if (isIntString(s)) {
+        // 普通の整数ではBigIntを作らずNumberのみで完結させる（必要時のみgetterで遅延計算）
+        return new CasicParsedNumber('int', 1, Number(s), null, s, true);
     }
-    if (s === '' || s.toLowerCase() === 'false') {
-        return { kind: 'int', rank: 1, num: 0, big: 0n, isValidNum: (s.toLowerCase() === 'false') };
-    }
-    if (isInfinityString(s)) {
-        const isNeg = s.startsWith('-');
-        return { kind: 'float', rank: 3, num: isNeg ? -Infinity : Infinity, big: 0n, isValidNum: true };
+    if (isFloatString(s)) {
+        return new CasicParsedNumber('float', 3, Number(s), null, null, true);
     }
     if (isBigIntString(s)) {
         const b = BigInt(s.slice(0, -1));
-        return { kind: 'bigint', rank: 2, num: Number(b), big: b, isValidNum: true };
+        return new CasicParsedNumber('bigint', 2, Number(b), b, null, true);
     }
-    if (isIntString(s)) {
-        const n = Number(s);
-        return { kind: 'int', rank: 1, num: n, big: BigInt(s), isValidNum: true };
+    const lower = s.toLowerCase();
+    if (lower === 'true') return PARSED_ONE_VALID;
+    if (lower === 'false') return PARSED_ZERO_VALID;
+    if (isInfinityString(s)) {
+        const isNeg = s.startsWith('-');
+        return new CasicParsedNumber('float', 3, isNeg ? -Infinity : Infinity, 0n, null, true);
     }
-    if (isFloatString(s)) {
-        const f = Number(s);
-        const b = Number.isFinite(f) ? BigInt(Math.trunc(f)) : 0n;
-        return { kind: 'float', rank: 3, num: f, big: b, isValidNum: true };
-    }
-    return { kind: 'int', rank: 1, num: 0, big: 0n, isValidNum: false };
+    return PARSED_ZERO_INVALID;
 }
 
 function isCasicTruthy(val) {
+    // 高速パス: "0", "", "1" 等は parseCasicNumber を呼ばずに即判定
+    if (val === '0' || val === '' || val === 0 || val === false) return false;
+    if (val === '1' || val === 1 || val === true) return true;
     const parsed = parseCasicNumber(val);
     if (parsed.kind === 'bigint') {
         return parsed.big !== 0n;
@@ -348,11 +384,13 @@ function applyNumericBinaryOp(leftStr, rightStr, op) {
     }
 
     if (op === '<<' || op === '>>') {
-        const shiftAmount = R.big;
-        const resBig = (op === '<<') ? (L.big << shiftAmount) : (L.big >> shiftAmount);
         if (L.rank === 2 || R.rank === 2) {
+            const shiftAmount = R.big;
+            const resBig = (op === '<<') ? (L.big << shiftAmount) : (L.big >> shiftAmount);
             return resBig.toString() + 'n';
         }
+        const shiftAmount = R.big;
+        const resBig = (op === '<<') ? (L.big << shiftAmount) : (L.big >> shiftAmount);
         return String(Number(resBig));
     }
 
@@ -454,26 +492,31 @@ function normalizeCasicDecimalString(rawStr) {
 }
 
 function areCasicValuesEqual(v1, v2) {
+    // 高速パス: 同じプリミティブ文字列なら即 true
+    if (typeof v1 === 'string' && typeof v2 === 'string' && v1 === v2) {
+        return true;
+    }
     if (Array.isArray(v1) || Array.isArray(v2) || isPlainDictObject(v1) || isPlainDictObject(v2)) {
         return JSON.stringify(v1) === JSON.stringify(v2);
     }
     const s1 = String(v1);
     const s2 = String(v2);
+    if (s1 === s2) return true;
+
     if (isNumericLiteralString(s1) && isNumericLiteralString(s2)) {
         const c1 = cleanText(s1);
         const c2 = cleanText(s2);
+        if (c1 === c2) return true;
         if (isInfinityString(c1) || isInfinityString(c2)) {
             return parseCasicNumber(c1).num === parseCasicNumber(c2).num;
         }
         const isBig1 = isBigIntString(c1);
         const isBig2 = isBigIntString(c2);
 
-        // どちらも15文字未満（かつBigIntでない）なら倍精度浮動小数点数として高速に比較
         if (c1.length < 15 && c2.length < 15 && !isBig1 && !isBig2) {
             return Number(c1) === Number(c2);
         }
 
-        // どちらかが15文字以上の場合：整数同士ならBigInt、小数を含むなら末尾0を正規化した文字列で厳密比較
         const isInt1 = isIntString(c1) || isBig1;
         const isInt2 = isIntString(c2) || isBig2;
         if (isInt1 && isInt2) {
@@ -494,14 +537,18 @@ function applyEqualityOp(leftNodeResult, rightNodeResult, op) {
 
     let isEq = false;
 
-    if (lIsTrueSpecial && !rIsTrueSpecial) {
+    if (!lIsTrueSpecial && !rIsTrueSpecial) {
+        if (typeof lVal === 'string' && typeof rVal === 'string' && lVal === rVal) {
+            isEq = true;
+        } else {
+            isEq = areCasicValuesEqual(lVal, rVal);
+        }
+    } else if (lIsTrueSpecial && !rIsTrueSpecial) {
         isEq = isCasicTruthy(rVal);
     } else if (rIsTrueSpecial && !lIsTrueSpecial) {
         isEq = isCasicTruthy(lVal);
-    } else if (lIsTrueSpecial && rIsTrueSpecial) {
-        isEq = true;
     } else {
-        isEq = areCasicValuesEqual(lVal, rVal);
+        isEq = true;
     }
 
     if (op === '!=' || op === '<>') {

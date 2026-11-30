@@ -75,6 +75,13 @@ function parseRangeOrIndexSpec(specStr, defaultN1, defaultN2) {
     return { isSpecified: true, isRange: false, n: n, n1: n, n2: n };
 }
 
+function ensureGameModeForAsync(cmdName, lineNum) {
+    if (!state.isGameMode) {
+        state.isGameMode = true;
+        state.warnings.push('[Line ' + lineNum + '] [警告] game命令を宣言せずに非同期命令 (' + cmdName + ') が実行されたため、自動でgame命令を有効化しました');
+    }
+}
+
 // ==========================================
 // 2. 辞書・配列・変数の代入命令
 // ==========================================
@@ -628,6 +635,51 @@ function executeReplaceCommand(restRaw) {
     setArray(targetName, arr);
 }
 
+function executeWatchCommand(restRaw) {
+    const parsed = parseCommandOptionAndTarget(restRaw);
+    let enable = true;
+    if (parsed.optStr !== null && cleanText(parsed.optStr) !== '') {
+        enable = isCasicTruthy(evaluateExpression(parsed.optStr));
+    }
+    const targetArgs = splitCommandTargetArgs(parsed.targetStr);
+    if (targetArgs.length === 0) {
+        throw new Error('watch命令には追跡する変数を指定してください');
+    }
+    for (let i = 0; i < targetArgs.length; i++) {
+        const vName = cleanText(targetArgs[i]);
+        if (!isValidVarIdentifier(vName)) {
+            throw new Error('watch命令の変数名が正しくありません: ' + vName);
+        }
+        const key = vName.toLowerCase();
+        if (enable) {
+            state.watchedVars[key] = { prevVal: getVar(key) };
+        } else {
+            delete state.watchedVars[key];
+        }
+    }
+}
+
+function executeCancelCommand(restRaw) {
+    const trimmed = cleanText(restRaw);
+    if (trimmed === '') {
+        for (let i = 0; i < state.afterTasks.length; i++) {
+            state.afterTasks[i].cancelled = true;
+        }
+        state.afterTasks = [];
+        return;
+    }
+    const targetName = toDisplayString(evaluateExpression(trimmed));
+    const nextTasks = [];
+    for (let i = 0; i < state.afterTasks.length; i++) {
+        if (state.afterTasks[i].name === targetName) {
+            state.afterTasks[i].cancelled = true;
+        } else {
+            nextTasks.push(state.afterTasks[i]);
+        }
+    }
+    state.afterTasks = nextTasks;
+}
+
 function executeDelCommand(restRaw) {
     const parsed = parseCommandOptionAndTarget(restRaw);
     const args = splitCommandTargetArgs(parsed.targetStr);
@@ -781,7 +833,8 @@ function executeJsCommand(restRaw) {
     fn();
 }
 
-function executeFetchCommand(restRaw) {
+function executeFetchCommand(restRaw, lineNum) {
+    ensureGameModeForAsync('fetch', lineNum || 1);
     const parsed = parseCommandOptionAndTarget(restRaw);
     const args = splitCommandTargetArgs(parsed.targetStr);
     if (args.length < 2) throw new Error('fetch命令には代入先の変数とURLを指定してください');
