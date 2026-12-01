@@ -5,7 +5,7 @@
 function parseCasicArrayLiteralString(rawStr) {
     const s = cleanText(rawStr);
     if (!s.startsWith('[') || !s.endsWith(']')) {
-        return [s];
+        return [toVarStorage(s)];
     }
     const inner = cleanText(s.slice(1, -1));
     if (inner === '') return [];
@@ -24,7 +24,7 @@ function parseCasicArrayLiteralString(rawStr) {
             const exprPart = cleanText(p.slice(1));
             if (exprPart === '') return "";
             const evaluated = evaluateExpression(exprPart);
-            return Array.isArray(evaluated) ? cloneArrayDeep(evaluated) : String(evaluated);
+            return Array.isArray(evaluated) ? cloneArrayDeep(evaluated) : toVarStorage(evaluated);
         }
         if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) {
             if (p.length >= 2) {
@@ -34,22 +34,23 @@ function parseCasicArrayLiteralString(rawStr) {
         if (p.startsWith('/')) {
             return unescapeCasicString(p.slice(1));
         }
-        return unescapeCasicString(p);
+        return toVarStorage(unescapeCasicString(p));
     });
 }
 
 function coerceToArray(val) {
     if (Array.isArray(val)) return cloneArrayDeep(val);
+    if (typeof val === 'number') return [val];
     const s = cleanText(val);
     if (s === '') return [];
     if (s.startsWith('[') && s.endsWith(']')) {
         return parseCasicArrayLiteralString(s);
     }
-    return [String(val)];
+    return [toVarStorage(val)];
 }
 
 function parseNestedCasicStructure(val) {
-    if (Array.isArray(val) || isPlainDictObject(val)) {
+    if (Array.isArray(val) || isPlainDictObject(val) || typeof val === 'number') {
         return val;
     }
     const s = cleanText(val);
@@ -272,7 +273,6 @@ function tokenizeExpression(exprStr) {
             continue;
         }
 
-        // 処理順1: "" または '' による文字列化（"\" などもそのまま閉じられるよう同じクォート文字で終端）
         if (ch === '"' || ch === "'") {
             const q = ch;
             let end = i + 1;
@@ -483,11 +483,17 @@ function tokenizeExpression(exprStr) {
                     break;
                 }
             }
+            let hasBigSuffix = false;
             if (!hasDot && (exprStr[end] === 'n' || exprStr[end] === 'N')) {
+                hasBigSuffix = true;
                 end++;
             }
             const numStr = exprStr.slice(i, end);
-            tokens.push({ type: 'NUMBER', value: numStr });
+            // 15桁以下の安全な整数リテラルは直接 JS の number 型としてトークン化
+            const tokenVal = (!hasDot && !hasBigSuffix && isCanonicalSafeIntString(numStr))
+                ? Number(numStr)
+                : numStr;
+            tokens.push({ type: 'NUMBER', value: tokenVal });
             i = end;
             afterValue = true;
             continue;
@@ -543,8 +549,9 @@ function tokenizeExpression(exprStr) {
 
 function evalIndexToInt(nodeResult, defaultVal) {
     if (!nodeResult) return defaultVal;
-    const parsed = parseCasicNumber(nodeResult.value);
-    return Math.trunc(parsed.num);
+    const v = nodeResult.value;
+    if (typeof v === 'number') return Math.trunc(v);
+    return Math.trunc(toCasicNum(v));
 }
 
 function applyStringBraceSlice(targetStr, startRes, endRes, hasColon) {
@@ -600,6 +607,7 @@ function resolveArgAsCollectionOrValue(argRes) {
         if (hasArray(argRes.identName)) return getArray(argRes.identName);
         if (hasDict(argRes.identName)) return getDict(argRes.identName);
     }
+    if (typeof argRes.value === 'number') return argRes.value;
     const s = String(argRes.value);
     if (s.startsWith('[') && s.endsWith(']')) {
         return parseCasicArrayLiteralString(s);
@@ -654,7 +662,7 @@ function parseAndEvaluateTokens(tokens) {
         let left = parseLogicalXor();
         while (matchOp('||')) {
             const right = parseLogicalXor();
-            const res = (isCasicTruthy(left.value) || isCasicTruthy(right.value)) ? "1" : "0";
+            const res = (isCasicTruthy(left.value) || isCasicTruthy(right.value)) ? 1 : 0;
             left = { value: res, isTrueSpecial: false };
         }
         return left;
@@ -666,7 +674,7 @@ function parseAndEvaluateTokens(tokens) {
             const right = parseLogicalAnd();
             const b1 = isCasicTruthy(left.value);
             const b2 = isCasicTruthy(right.value);
-            const res = (b1 === b2) ? "0" : "1";
+            const res = (b1 === b2) ? 0 : 1;
             left = { value: res, isTrueSpecial: false };
         }
         return left;
@@ -676,7 +684,7 @@ function parseAndEvaluateTokens(tokens) {
         let left = parseEquality();
         while (matchOp('&&')) {
             const right = parseEquality();
-            const res = (isCasicTruthy(left.value) && isCasicTruthy(right.value)) ? "1" : "0";
+            const res = (isCasicTruthy(left.value) && isCasicTruthy(right.value)) ? 1 : 0;
             left = { value: res, isTrueSpecial: false };
         }
         return left;
@@ -720,12 +728,12 @@ function parseAndEvaluateTokens(tokens) {
         let allTrue = true;
         for (let i = 0; i < ops.length; i++) {
             const stepRes = applyRelationalOp(operands[i].value, operands[i + 1].value, ops[i]);
-            if (stepRes !== "1") {
+            if (!stepRes) {
                 allTrue = false;
                 break;
             }
         }
-        return { value: allTrue ? "1" : "0", isTrueSpecial: false };
+        return { value: allTrue ? 1 : 0, isTrueSpecial: false };
     }
 
     function parseShift() {
@@ -843,10 +851,10 @@ function parseAndEvaluateTokens(tokens) {
             const op = consume().value;
             const operand = parseUnary();
             if (op === '!') {
-                const inverted = isCasicTruthy(operand.value) ? "0" : "1";
+                const inverted = isCasicTruthy(operand.value) ? 0 : 1;
                 return { value: inverted, isTrueSpecial: false };
             } else {
-                const negated = applyNumericBinaryOp("0", operand.value, '-');
+                const negated = applyNumericBinaryOp(0, operand.value, '-');
                 return { value: negated, isTrueSpecial: false };
             }
         }
@@ -1004,6 +1012,7 @@ function parseAndEvaluateTokens(tokens) {
 }
 
 function evaluateExpression(expr) {
+    if (typeof expr === 'number') return expr;
     const s = cleanText(expr);
     if (s === '') return "";
     const tokens = tokenizeExpression(s);

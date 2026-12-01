@@ -190,82 +190,109 @@ function computeSha256Hex(str) {
 }
 
 // ==========================================
-// 2. 数値解釈（BigInt遅延評価）・四則演算・比較・ソート比較
+// 2. 数値解釈（プリミティブ直接計算）・四則演算・比較・ソート比較
 // ==========================================
 
-class CasicParsedNumber {
-    constructor(kind, rank, num, big, rawStr, isValidNum) {
-        this.kind = kind;
-        this.rank = rank;
-        this.num = num;
-        this._big = big;
-        this._raw = rawStr;
-        this.isValidNum = isValidNum;
-    }
-    get big() {
-        if (this._big !== null) return this._big;
-        if (this.kind === 'int') {
-            this._big = (this._raw !== null && this._raw.length > 15)
-                ? BigInt(this._raw)
-                : BigInt(Math.trunc(this.num));
-            return this._big;
-        }
-        if (this.kind === 'float') {
-            this._big = Number.isFinite(this.num) ? BigInt(Math.trunc(this.num)) : 0n;
-            return this._big;
-        }
-        this._big = 0n;
-        return 0n;
-    }
+function getCasicNumRank(v) {
+    if (typeof v === 'number') return Number.isInteger(v) ? 1 : 3;
+    if (typeof v !== 'string') return 1;
+    const s = cleanText(v);
+    if (s === '' || s === '0' || s === '1') return 1;
+    if (isFloatString(s) || isInfinityString(s)) return 3;
+    if (isBigIntString(s)) return 2;
+    return 1;
 }
 
-const PARSED_ZERO_INVALID = new CasicParsedNumber('int', 1, 0, 0n, null, false);
-const PARSED_ZERO_VALID = new CasicParsedNumber('int', 1, 0, 0n, '0', true);
-const PARSED_ONE_VALID = new CasicParsedNumber('int', 1, 1, 1n, '1', true);
+function toCasicNum(v) {
+    if (typeof v === 'number') return v;
+    if (v === '' || v === '0' || v === false) return 0;
+    if (v === '1' || v === true) return 1;
+    if (Array.isArray(v) || isPlainDictObject(v)) return 0;
+    const s = cleanText(v);
+    if (s === '' || s === '0') return 0;
+    if (s === '1') return 1;
+    if (isIntString(s) || isFloatString(s)) return Number(s);
+    if (isBigIntString(s)) return Number(BigInt(s.slice(0, -1)));
+    const lower = s.toLowerCase();
+    if (lower === 'true') return 1;
+    if (lower === 'false') return 0;
+    if (isInfinityString(s)) return s.startsWith('-') ? -Infinity : Infinity;
+    return 0;
+}
+
+function toCasicBig(v) {
+    if (typeof v === 'number') return Number.isFinite(v) ? BigInt(Math.trunc(v)) : 0n;
+    if (v === '' || v === '0' || v === false) return 0n;
+    if (v === '1' || v === true) return 1n;
+    if (Array.isArray(v) || isPlainDictObject(v)) return 0n;
+    const s = cleanText(v);
+    if (s === '' || s === '0') return 0n;
+    if (s === '1') return 1n;
+    if (isIntString(s)) return BigInt(s);
+    if (isBigIntString(s)) return BigInt(s.slice(0, -1));
+    if (isFloatString(s)) {
+        const f = Number(s);
+        return Number.isFinite(f) ? BigInt(Math.trunc(f)) : 0n;
+    }
+    if (s.toLowerCase() === 'true') return 1n;
+    return 0n;
+}
+
+// 他ファイル（casic-cmd.js / casic-funcs.js 等）からの呼び出し互換用（クラス・getter不使用）
+const PARSED_ZERO_INVALID = { kind: 'int', rank: 1, num: 0, big: 0n, isValidNum: false };
+const PARSED_ZERO_VALID = { kind: 'int', rank: 1, num: 0, big: 0n, isValidNum: true };
+const PARSED_ONE_VALID = { kind: 'int', rank: 1, num: 1, big: 1n, isValidNum: true };
 
 function parseCasicNumber(rawVal) {
-    if (rawVal === '0' || rawVal === 0) return PARSED_ZERO_VALID;
-    if (rawVal === '1' || rawVal === 1) return PARSED_ONE_VALID;
-    if (rawVal === '') return PARSED_ZERO_INVALID;
-    if (Array.isArray(rawVal) || isPlainDictObject(rawVal)) {
+    if (typeof rawVal === 'number') {
+        if (rawVal === 0) return PARSED_ZERO_VALID;
+        if (rawVal === 1) return PARSED_ONE_VALID;
+        if (Number.isInteger(rawVal)) {
+            return { kind: 'int', rank: 1, num: rawVal, big: BigInt(rawVal), isValidNum: true };
+        }
+        return { kind: 'float', rank: 3, num: rawVal, big: Number.isFinite(rawVal) ? BigInt(Math.trunc(rawVal)) : 0n, isValidNum: true };
+    }
+    if (rawVal === '0') return PARSED_ZERO_VALID;
+    if (rawVal === '1') return PARSED_ONE_VALID;
+    if (rawVal === '' || Array.isArray(rawVal) || isPlainDictObject(rawVal)) {
         return PARSED_ZERO_INVALID;
     }
-
     const s = cleanText(rawVal);
     if (s === '') return PARSED_ZERO_INVALID;
     if (s === '0') return PARSED_ZERO_VALID;
     if (s === '1') return PARSED_ONE_VALID;
-
     if (isIntString(s)) {
-        // 普通の整数ではBigIntを作らずNumberのみで完結させる（必要時のみgetterで遅延計算）
-        return new CasicParsedNumber('int', 1, Number(s), null, s, true);
+        const n = Number(s);
+        return { kind: 'int', rank: 1, num: n, big: s.length > 15 ? BigInt(s) : BigInt(Math.trunc(n)), isValidNum: true };
     }
     if (isFloatString(s)) {
-        return new CasicParsedNumber('float', 3, Number(s), null, null, true);
+        const f = Number(s);
+        return { kind: 'float', rank: 3, num: f, big: Number.isFinite(f) ? BigInt(Math.trunc(f)) : 0n, isValidNum: true };
     }
     if (isBigIntString(s)) {
         const b = BigInt(s.slice(0, -1));
-        return new CasicParsedNumber('bigint', 2, Number(b), b, null, true);
+        return { kind: 'bigint', rank: 2, num: Number(b), big: b, isValidNum: true };
     }
     const lower = s.toLowerCase();
     if (lower === 'true') return PARSED_ONE_VALID;
     if (lower === 'false') return PARSED_ZERO_VALID;
     if (isInfinityString(s)) {
         const isNeg = s.startsWith('-');
-        return new CasicParsedNumber('float', 3, isNeg ? -Infinity : Infinity, 0n, null, true);
+        return { kind: 'float', rank: 3, num: isNeg ? -Infinity : Infinity, big: 0n, isValidNum: true };
     }
     return PARSED_ZERO_INVALID;
 }
 
 function isCasicTruthy(val) {
-    // 高速パス: "0", "", "1" 等は parseCasicNumber を呼ばずに即判定
-    if (val === '0' || val === '' || val === 0 || val === false) return false;
-    if (val === '1' || val === 1 || val === true) return true;
-    const parsed = parseCasicNumber(val);
-    if (parsed.kind === 'bigint') {
-        return parsed.big !== 0n;
+    if (typeof val === 'number') return val !== 0;
+    if (val === '0' || val === '' || val === false) return false;
+    if (val === '1' || val === true) return true;
+    if (typeof val === 'string') {
+        const s = cleanText(val);
+        if (isBigIntString(s)) return BigInt(s.slice(0, -1)) !== 0n;
+        return toCasicNum(s) !== 0;
     }
-    return parsed.num !== 0;
+    return false;
 }
 
 function bigIntPow(base, exp) {
@@ -300,12 +327,11 @@ function bigIntLcm(a, b) {
 }
 
 function applyRoundingFunction(mode, n1Val, n2Val) {
-    const p1 = parseCasicNumber(n1Val);
-    if (!Number.isFinite(p1.num)) return formatFloatStorage(p1.num);
-    const x = p1.num;
+    const x = toCasicNum(n1Val);
+    if (!Number.isFinite(x)) return formatFloatStorage(x);
     const n2 = (n2Val === undefined || n2Val === null || cleanText(n2Val) === '')
         ? 0
-        : Math.trunc(parseCasicNumber(n2Val).num);
+        : Math.trunc(toCasicNum(n2Val));
 
     const factor = Math.pow(10, -n2);
     const scaled = x * factor;
@@ -374,42 +400,80 @@ function convertBaseCasic(n1Raw, fromRadix, toRadix) {
     return isNeg ? ('-' + out) : out;
 }
 
-function applyNumericBinaryOp(leftStr, rightStr, op) {
-    const L = parseCasicNumber(leftStr);
-    const R = parseCasicNumber(rightStr);
+function applyNumericBinaryOp(l, r, op) {
+    // 高速パス: 両方とも JS の number 型（安全な整数）の場合、パースなしで直接計算
+    if (typeof l === 'number' && typeof r === 'number') {
+        if (op === '+') { const res = l + r; return Number.isSafeInteger(res) ? res : String(res); }
+        if (op === '-') { const res = l - r; return Number.isSafeInteger(res) ? res : String(res); }
+        if (op === '*') { const res = l * r; return Number.isSafeInteger(res) ? res : String(res); }
+        if (op === '/') {
+            if (r === 0) throw new Error('0による除算です');
+            return Math.trunc(l / r);
+        }
+        if (op === '%') {
+            if (r === 0) throw new Error('0による剰余です');
+            const absB = Math.abs(r);
+            return ((l % absB) + absB) % absB;
+        }
+        if (op === '/.') {
+            if (r === 0) throw new Error('0による除算です');
+            return formatFloatStorage(l / r);
+        }
+        if (op === '^') {
+            const p = Math.pow(l, r);
+            if (r < 0) return formatFloatStorage(p);
+            const tr = Math.trunc(p);
+            return Number.isSafeInteger(tr) ? tr : String(tr);
+        }
+        if (op === '<<') {
+            const res = Number(BigInt(l) << BigInt(r));
+            return Number.isSafeInteger(res) ? res : String(res);
+        }
+        if (op === '>>') {
+            const res = Number(BigInt(l) >> BigInt(r));
+            return Number.isSafeInteger(res) ? res : String(res);
+        }
+    }
 
     if (op === '/.') {
-        if (R.num === 0) throw new Error('0による除算です');
-        return formatFloatStorage(L.num / R.num);
+        const rn = toCasicNum(r);
+        if (rn === 0) throw new Error('0による除算です');
+        return formatFloatStorage(toCasicNum(l) / rn);
     }
+
+    const lr = getCasicNumRank(l);
+    const rr = getCasicNumRank(r);
 
     if (op === '<<' || op === '>>') {
-        if (L.rank === 2 || R.rank === 2) {
-            const shiftAmount = R.big;
-            const resBig = (op === '<<') ? (L.big << shiftAmount) : (L.big >> shiftAmount);
+        const lb = toCasicBig(l);
+        const rb = toCasicBig(r);
+        const resBig = (op === '<<') ? (lb << rb) : (lb >> rb);
+        if (lr === 2 || rr === 2) {
             return resBig.toString() + 'n';
         }
-        const shiftAmount = R.big;
-        const resBig = (op === '<<') ? (L.big << shiftAmount) : (L.big >> shiftAmount);
-        return String(Number(resBig));
+        const numRes = Number(resBig);
+        return Number.isSafeInteger(numRes) ? numRes : String(numRes);
     }
 
-    const maxRank = Math.max(L.rank, R.rank);
+    const maxRank = lr > rr ? lr : rr;
 
     if (op === '/') {
         if (maxRank === 2) {
-            if (R.big === 0n) throw new Error('0による除算です');
-            return (L.big / R.big).toString() + 'n';
+            const rb = toCasicBig(r);
+            if (rb === 0n) throw new Error('0による除算です');
+            return (toCasicBig(l) / rb).toString() + 'n';
         }
-        if (R.num === 0) throw new Error('0による除算です');
-        const q = L.num / R.num;
+        const rn = toCasicNum(r);
+        if (rn === 0) throw new Error('0による除算です');
+        const q = toCasicNum(l) / rn;
         if (!Number.isFinite(q)) return formatFloatStorage(q);
-        return String(Math.trunc(q));
+        const tr = Math.trunc(q);
+        return Number.isSafeInteger(tr) ? tr : String(tr);
     }
 
     if (maxRank === 3) {
-        const a = L.num;
-        const b = R.num;
+        const a = toCasicNum(l);
+        const b = toCasicNum(r);
         if (op === '+') return formatFloatStorage(a + b);
         if (op === '-') return formatFloatStorage(a - b);
         if (op === '*') return formatFloatStorage(a * b);
@@ -422,8 +486,8 @@ function applyNumericBinaryOp(leftStr, rightStr, op) {
     }
 
     if (maxRank === 2) {
-        const a = L.big;
-        const b = R.big;
+        const a = toCasicBig(l);
+        const b = toCasicBig(r);
         if (op === '+') return (a + b).toString() + 'n';
         if (op === '-') return (a - b).toString() + 'n';
         if (op === '*') return (a * b).toString() + 'n';
@@ -435,40 +499,53 @@ function applyNumericBinaryOp(leftStr, rightStr, op) {
         }
     }
 
-    const a = L.num;
-    const b = R.num;
-    if (op === '+') return String(a + b);
-    if (op === '-') return String(a - b);
-    if (op === '*') return String(a * b);
+    const a = toCasicNum(l);
+    const b = toCasicNum(r);
+    if (op === '+') { const res = a + b; return Number.isSafeInteger(res) ? res : String(res); }
+    if (op === '-') { const res = a - b; return Number.isSafeInteger(res) ? res : String(res); }
+    if (op === '*') { const res = a * b; return Number.isSafeInteger(res) ? res : String(res); }
     if (op === '^') {
         const p = Math.pow(a, b);
-        return (b < 0) ? formatFloatStorage(p) : String(Math.trunc(p));
+        if (b < 0) return formatFloatStorage(p);
+        const tr = Math.trunc(p);
+        return Number.isSafeInteger(tr) ? tr : String(tr);
     }
     if (op === '%') {
         if (b === 0) throw new Error('0による剰余です');
         const absB = Math.abs(b);
-        return String(((a % absB) + absB) % absB);
+        const res = ((a % absB) + absB) % absB;
+        return Number.isSafeInteger(res) ? res : String(res);
     }
 
-    return "0";
+    return 0;
 }
 
 function applyRelationalOp(leftVal, rightVal, op) {
-    const L = parseCasicNumber(leftVal);
-    const R = parseCasicNumber(rightVal);
-    let res = false;
-    if (L.rank === 2 && R.rank === 2) {
-        if (op === '<') res = L.big < R.big;
-        else if (op === '<=') res = L.big <= R.big;
-        else if (op === '>') res = L.big > R.big;
-        else if (op === '>=') res = L.big >= R.big;
-    } else {
-        if (op === '<') res = L.num < R.num;
-        else if (op === '<=') res = L.num <= R.num;
-        else if (op === '>') res = L.num > R.num;
-        else if (op === '>=') res = L.num >= R.num;
+    // 高速パス: number 同士の大小比較
+    if (typeof leftVal === 'number' && typeof rightVal === 'number') {
+        if (op === '<') return leftVal < rightVal ? 1 : 0;
+        if (op === '<=') return leftVal <= rightVal ? 1 : 0;
+        if (op === '>') return leftVal > rightVal ? 1 : 0;
+        if (op === '>=') return leftVal >= rightVal ? 1 : 0;
     }
-    return res ? "1" : "0";
+
+    let res = false;
+    if (getCasicNumRank(leftVal) === 2 && getCasicNumRank(rightVal) === 2) {
+        const lb = toCasicBig(leftVal);
+        const rb = toCasicBig(rightVal);
+        if (op === '<') res = lb < rb;
+        else if (op === '<=') res = lb <= rb;
+        else if (op === '>') res = lb > rb;
+        else if (op === '>=') res = lb >= rb;
+    } else {
+        const ln = toCasicNum(leftVal);
+        const rn = toCasicNum(rightVal);
+        if (op === '<') res = ln < rn;
+        else if (op === '<=') res = ln <= rn;
+        else if (op === '>') res = ln > rn;
+        else if (op === '>=') res = ln >= rn;
+    }
+    return res ? 1 : 0;
 }
 
 function normalizeCasicDecimalString(rawStr) {
@@ -492,7 +569,9 @@ function normalizeCasicDecimalString(rawStr) {
 }
 
 function areCasicValuesEqual(v1, v2) {
-    // 高速パス: 同じプリミティブ文字列なら即 true
+    if (typeof v1 === 'number' && typeof v2 === 'number') {
+        return v1 === v2;
+    }
     if (typeof v1 === 'string' && typeof v2 === 'string' && v1 === v2) {
         return true;
     }
@@ -508,7 +587,7 @@ function areCasicValuesEqual(v1, v2) {
         const c2 = cleanText(s2);
         if (c1 === c2) return true;
         if (isInfinityString(c1) || isInfinityString(c2)) {
-            return parseCasicNumber(c1).num === parseCasicNumber(c2).num;
+            return toCasicNum(c1) === toCasicNum(c2);
         }
         const isBig1 = isBigIntString(c1);
         const isBig2 = isBigIntString(c2);
@@ -535,15 +614,20 @@ function applyEqualityOp(leftNodeResult, rightNodeResult, op) {
     const lIsTrueSpecial = leftNodeResult.isTrueSpecial === true;
     const rIsTrueSpecial = rightNodeResult.isTrueSpecial === true;
 
-    let isEq = false;
-
     if (!lIsTrueSpecial && !rIsTrueSpecial) {
-        if (typeof lVal === 'string' && typeof rVal === 'string' && lVal === rVal) {
-            isEq = true;
-        } else {
-            isEq = areCasicValuesEqual(lVal, rVal);
+        if (typeof lVal === 'number' && typeof rVal === 'number') {
+            const eq = (lVal === rVal);
+            return (op === '!=' || op === '<>') ? (eq ? 0 : 1) : (eq ? 1 : 0);
         }
-    } else if (lIsTrueSpecial && !rIsTrueSpecial) {
+        if (typeof lVal === 'string' && typeof rVal === 'string' && lVal === rVal) {
+            return (op === '!=' || op === '<>') ? 0 : 1;
+        }
+        const eq = areCasicValuesEqual(lVal, rVal);
+        return (op === '!=' || op === '<>') ? (eq ? 0 : 1) : (eq ? 1 : 0);
+    }
+
+    let isEq = false;
+    if (lIsTrueSpecial && !rIsTrueSpecial) {
         isEq = isCasicTruthy(rVal);
     } else if (rIsTrueSpecial && !lIsTrueSpecial) {
         isEq = isCasicTruthy(lVal);
@@ -552,12 +636,15 @@ function applyEqualityOp(leftNodeResult, rightNodeResult, op) {
     }
 
     if (op === '!=' || op === '<>') {
-        return isEq ? "0" : "1";
+        return isEq ? 0 : 1;
     }
-    return isEq ? "1" : "0";
+    return isEq ? 1 : 0;
 }
 
 function compareCasicNumericSort(a, b) {
+    if (typeof a === 'number' && typeof b === 'number') {
+        return a - b;
+    }
     const sa = Array.isArray(a) ? formatArrayAsCasicString(a) : String(a);
     const sb = Array.isArray(b) ? formatArrayAsCasicString(b) : String(b);
 
@@ -566,12 +653,14 @@ function compareCasicNumericSort(a, b) {
     if (catA !== catB) return catA - catB;
 
     if (catA === 1) {
-        const na = parseCasicNumber(sa);
-        const nb = parseCasicNumber(sb);
-        if (na.rank === 2 && nb.rank === 2) {
-            return na.big < nb.big ? -1 : (na.big > nb.big ? 1 : 0);
+        if (getCasicNumRank(sa) === 2 && getCasicNumRank(sb) === 2) {
+            const ba = toCasicBig(sa);
+            const bb = toCasicBig(sb);
+            return ba < bb ? -1 : (ba > bb ? 1 : 0);
         }
-        return na.num < nb.num ? -1 : (na.num > nb.num ? 1 : 0);
+        const na = toCasicNum(sa);
+        const nb = toCasicNum(sb);
+        return na < nb ? -1 : (na > nb ? 1 : 0);
     }
     if (catA === 2) {
         return sa < sb ? -1 : (sa > sb ? 1 : 0);

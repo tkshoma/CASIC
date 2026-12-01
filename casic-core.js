@@ -76,8 +76,28 @@ function isValidVarIdentifier(str) {
     return isValidIdentifier(str);
 }
 
+function isCanonicalSafeIntString(s) {
+    if (typeof s !== 'string') return false;
+    const len = s.length;
+    if (len === 0 || len > 15) return false;
+    if (s === '0') return true;
+    let i = 0;
+    if (s.charCodeAt(0) === 45) { // '-'
+        if (len === 1) return false;
+        i = 1;
+    }
+    const first = s.charCodeAt(i);
+    if (first < 49 || first > 57) return false; // '1'..'9'
+    for (i++; i < len; i++) {
+        const c = s.charCodeAt(i);
+        if (c < 48 || c > 57) return false;
+    }
+    return true;
+}
+
 function isIntString(str) {
-    if (!str) return false;
+    if (typeof str === 'number') return Number.isInteger(str);
+    if (typeof str !== 'string' || !str) return false;
     let i = 0;
     if (str[0] === '+' || str[0] === '-') i++;
     if (i >= str.length) return false;
@@ -88,14 +108,15 @@ function isIntString(str) {
 }
 
 function isBigIntString(str) {
-    if (!str || str.length < 2) return false;
+    if (typeof str !== 'string' || str.length < 2) return false;
     const last = str[str.length - 1];
     if (last !== 'n' && last !== 'N') return false;
     return isIntString(str.slice(0, -1));
 }
 
 function isFloatString(str) {
-    if (!str) return false;
+    if (typeof str === 'number') return Number.isFinite(str) && !Number.isInteger(str);
+    if (typeof str !== 'string' || !str) return false;
     let i = 0;
     if (str[0] === '+' || str[0] === '-') i++;
     let dotCount = 0;
@@ -114,6 +135,7 @@ function isFloatString(str) {
 }
 
 function isInfinityString(str) {
+    if (typeof str === 'number') return !Number.isFinite(str) && !Number.isNaN(str);
     if (!str) return false;
     const lower = cleanText(str).toLowerCase();
     return lower === 'inf' || lower === '+inf' || lower === '-inf' ||
@@ -122,22 +144,26 @@ function isInfinityString(str) {
 }
 
 function isNumericLiteralString(str) {
+    if (typeof str === 'number') return !Number.isNaN(str);
     return isIntString(str) || isBigIntString(str) || isFloatString(str) || isInfinityString(str);
 }
 
+// コードや入力データの読み込み時に1回だけゼロ幅スペースを除去する関数
+function stripZeroWidthChars(str) {
+    return String(str ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+}
+
+// ホットパス用: 正規表現や1文字ずつの再構築を行わず、前後の空白トリムのみを高速に行う
 function cleanText(str) {
-    const s = String(str);
-    let out = '';
-    for (let i = 0; i < s.length; i++) {
-        const code = s.charCodeAt(i);
-        if (code === 0x200B || code === 0x200C || code === 0x200D || code === 0xFEFF) continue;
-        out += s[i];
-    }
+    if (typeof str === 'number') return String(str);
+    const s = String(str ?? '');
+    const len = s.length;
+    if (len === 0) return '';
     let start = 0;
-    let end = out.length;
-    while (start < end && isSpaceChar(out[start])) start++;
-    while (end > start && isSpaceChar(out[end - 1])) end--;
-    return out.slice(start, end);
+    let end = len;
+    while (start < end && isSpaceChar(s[start])) start++;
+    while (end > start && isSpaceChar(s[end - 1])) end--;
+    return (start === 0 && end === len) ? s : s.slice(start, end);
 }
 
 function unescapeCasicString(str) {
@@ -381,6 +407,8 @@ const state = {
     asyncTempVars: {},
     inputPtr: 0,
     customInputText: null,
+    cachedInputRaw: null,
+    cachedInputClean: '',
     isGameMode: false,
     saveStore: {},
     rngSeed: null,
@@ -460,6 +488,19 @@ const ASSIGN_OPS = ['/.=', '+=', '-=', '&=', '*=', '/=', '%=', '='];
 // 3. 変数・配列・辞書のスコープ管理とフォーマット
 // ==========================================
 
+// 15桁以下の安全な整数は JS の number 型のまま保持する
+function toVarStorage(val) {
+    if (typeof val === 'number') {
+        return Number.isSafeInteger(val) ? val : formatFloatStorage(val);
+    }
+    if (typeof val === 'string') {
+        return isCanonicalSafeIntString(val) ? Number(val) : val;
+    }
+    if (Array.isArray(val)) return formatArrayAsCasicString(val);
+    if (isPlainDictObject(val)) return formatDictAsJsonString(val);
+    return String(val ?? '');
+}
+
 function getCurrentCallFrame() {
     return state.callStack.length > 0 ? state.callStack[state.callStack.length - 1] : null;
 }
@@ -484,12 +525,12 @@ function getVar(name) {
     if (Object.prototype.hasOwnProperty.call(state.asyncTempVars, key)) {
         return state.asyncTempVars[key];
     }
-    if (key === 'true') return "1";
-    if (key === 'false') return "0";
+    if (key === 'true') return 1;
+    if (key === 'false') return 0;
     if (state.isGameMode) {
-        if (key === 'mouse_x') return String(keyInputState.mouseX);
-        if (key === 'mouse_y') return String(keyInputState.mouseY);
-        if (key === 'mouse_wheel') return String(keyInputState.mouseWheel);
+        if (key === 'mouse_x') return keyInputState.mouseX;
+        if (key === 'mouse_y') return keyInputState.mouseY;
+        if (key === 'mouse_wheel') return keyInputState.mouseWheel;
     }
     const scope = resolveVarScope(key);
     if (scope.isLocal) {
@@ -502,12 +543,13 @@ function setVar(name, val) {
     const key = cleanText(name).toLowerCase();
     if (key === 'true' || key === 'false') return;
     if (state.isGameMode && (key === 'mouse_x' || key === 'mouse_y' || key === 'mouse_wheel')) return;
+    const stored = toVarStorage(val);
     const scope = resolveVarScope(key);
     if (scope.isLocal) {
-        scope.frame.locals[scope.key] = String(val);
+        scope.frame.locals[scope.key] = stored;
         return;
     }
-    state.vars[scope.key] = String(val);
+    state.vars[scope.key] = stored;
     state.lastModified = { kind: 'var', key: scope.key };
 }
 
@@ -561,7 +603,7 @@ function getArray(name) {
 }
 
 function cloneArrayDeep(arr) {
-    if (!Array.isArray(arr)) return String(arr);
+    if (!Array.isArray(arr)) return toVarStorage(arr);
     return arr.map(cloneArrayDeep);
 }
 
@@ -589,7 +631,7 @@ function cloneDictDeep(dictObj) {
         const v = dictObj[k];
         if (Array.isArray(v)) out[k] = cloneArrayDeep(v);
         else if (isPlainDictObject(v)) out[k] = cloneDictDeep(v);
-        else out[k] = String(v);
+        else out[k] = toVarStorage(v);
     }
     return out;
 }
@@ -627,7 +669,9 @@ function formatDictAsJsonString(dictObj) {
         const keyEsc = String(k).split('"').join(CHAR_BSLASH + '"');
         const val = dictObj[k];
         let valStr = '';
-        if (Array.isArray(val)) {
+        if (typeof val === 'number') {
+            valStr = String(val);
+        } else if (Array.isArray(val)) {
             valStr = formatArrayAsCasicString(val);
         } else if (isPlainDictObject(val)) {
             valStr = formatDictAsJsonString(val);
@@ -645,33 +689,40 @@ function formatDictAsJsonString(dictObj) {
 }
 
 function toDisplayString(val) {
+    if (typeof val === 'number') {
+        return String(val);
+    }
+    if (typeof val === 'string') {
+        if (isBigIntString(val)) return val.slice(0, -1);
+        if (isFloatString(val)) {
+            const n = Number(val);
+            if (Number.isFinite(n) && Math.floor(n) === n) {
+                return String(Math.trunc(n));
+            }
+        }
+        return val;
+    }
     if (Array.isArray(val)) {
         return val.map(toDisplayString).join(' ');
     }
     if (isPlainDictObject(val)) {
         return formatDictAsJsonString(val);
     }
-    const s = String(val);
-    if (isBigIntString(s)) {
-        return s.slice(0, -1);
-    }
-    if (isFloatString(s)) {
-        const n = Number(s);
-        if (Number.isFinite(n) && Math.floor(n) === n) {
-            return String(Math.trunc(n));
-        }
-    }
-    return s;
+    return String(val ?? '');
 }
 
 function formatArrayAsCasicString(arr) {
     if (!Array.isArray(arr)) {
+        if (typeof arr === 'number') return String(arr);
         if (isPlainDictObject(arr)) return formatDictAsJsonString(arr);
         const s = toDisplayString(arr);
         if (isNumericLiteralString(s) && !isInfinityString(s)) return s;
         return '"' + s.split('"').join(CHAR_BSLASH + '"') + '"';
     }
     const parts = arr.map(function(el) {
+        if (typeof el === 'number') {
+            return String(el);
+        }
         if (Array.isArray(el)) {
             return formatArrayAsCasicString(el);
         }
@@ -699,7 +750,8 @@ function normalizeJsonValueRec(v) {
         }
         return out;
     }
-    return String(v);
+    if (typeof v === 'number' && Number.isSafeInteger(v)) return v;
+    return toVarStorage(String(v));
 }
 
 function parseCasicJsonToDict(rawVal) {
@@ -721,7 +773,7 @@ function parseCasicJsonToDict(rawVal) {
 }
 
 // ==========================================
-// 4. 入力データ読み取りヘルパー
+// 4. 入力データ読み取りヘルパー（キャッシュ＆1回のみゼロ幅除去）
 // ==========================================
 
 function getRawInputString() {
@@ -730,7 +782,12 @@ function getRawInputString() {
     }
     const el = document.getElementById('input-data');
     if (!el) return '';
-    return String(el.value).split('\r\n').join('\n');
+    const rawVal = el.value;
+    if (state.cachedInputRaw !== rawVal) {
+        state.cachedInputRaw = rawVal;
+        state.cachedInputClean = stripZeroWidthChars(rawVal).split('\r\n').join('\n');
+    }
+    return state.cachedInputClean;
 }
 
 function readNextInputToken(customSep, advancePtr) {

@@ -1,5 +1,5 @@
 // ==========================================
-// CASIC -> JavaScript トランスコンパイラ 高速版 (casic-transpile.js)
+// CASIC -> JavaScript トランスコンパイラ 高速・Tree-shaking対応版 (casic-transpile.js)
 // ==========================================
 
 // 1. 仮想タブ切り替えの拡張（「⚡ JS変換」タブ対応）
@@ -44,6 +44,13 @@ const GRAPHICS_AUDIO_CMDS = new Set([
 const GAME_GFX_FUNCS = new Set([
     'g_shape', 'g_image', 'g_text', 'a_sound', 'g_color',
     'key', 'key_down', 'key_up', 'fps'
+]);
+
+// 引数配列 [...] と文字列ディスパッチを介さず _rt.f_<name>(...) で直接呼び出す頻出組み込み関数
+const DIRECT_BUILTIN_FUNCS = new Set([
+    'abs', 'not', 'sqrt', 'round', 'floor', 'ceil', 'trunc',
+    'min', 'max', 'sum', 'len', 'clamp', 'find', 'bs',
+    'ord', 'chr', 'str', 'num', 'big', 'if'
 ]);
 
 function isCanonicalSafeIntLiteral(s) {
@@ -134,6 +141,7 @@ function scanSingleStatementForSymbols(stmtRaw, ctx) {
                     inFunction: true,
                     isAsyncMode: ctx.isAsyncMode,
                     needsGameRuntime: ctx.needsGameRuntime,
+                    usedBuiltins: ctx.usedBuiltins,
                     paramSet: new Set(parsedFun.params),
                     localVars: new Set(),
                     localArrays: new Set(),
@@ -297,6 +305,7 @@ function preScanSymbolsForTranspile(lines, cfStructure, ctx) {
                 inFunction: true,
                 isAsyncMode: ctx.isAsyncMode,
                 needsGameRuntime: ctx.needsGameRuntime,
+                usedBuiltins: ctx.usedBuiltins,
                 paramSet: new Set(info.params),
                 localVars: new Set(),
                 localArrays: new Set(),
@@ -620,7 +629,13 @@ function transpileArgAllowingCollection(exprStr, ctx) {
     return transpileExpressionToJs(s, ctx);
 }
 
-function transpileTokensToJs(tokens, ctx) {
+function wrapTruthyIfNeeded(node) {
+    if (!node) return 'false';
+    if (node.isBoolInt) return node.code;
+    return '_rt.truthy(' + node.code + ')';
+}
+
+function transpileTokensToJsNode(tokens, ctx) {
     let pos = 0;
 
     function peek() { return pos < tokens.length ? tokens[pos] : null; }
@@ -640,7 +655,12 @@ function transpileTokensToJs(tokens, ctx) {
         let left = parseLogicalXor();
         while (matchOp('||')) {
             const right = parseLogicalXor();
-            left = { code: '((_rt.truthy(' + left.code + ') || _rt.truthy(' + right.code + ')) ? 1 : 0)', isTrueSpecial: false };
+            left = {
+                code: '((' + wrapTruthyIfNeeded(left) + ' || ' + wrapTruthyIfNeeded(right) + ') ? 1 : 0)',
+                isTrueSpecial: false,
+                isBoolInt: true,
+                isDirectVarVal: true
+            };
         }
         return left;
     }
@@ -649,7 +669,14 @@ function transpileTokensToJs(tokens, ctx) {
         let left = parseLogicalAnd();
         while (matchOp('^^')) {
             const right = parseLogicalAnd();
-            left = { code: '((_rt.truthy(' + left.code + ') !== _rt.truthy(' + right.code + ')) ? 1 : 0)', isTrueSpecial: false };
+            const lBool = left.isBoolInt ? ('Boolean(' + left.code + ')') : ('_rt.truthy(' + left.code + ')');
+            const rBool = right.isBoolInt ? ('Boolean(' + right.code + ')') : ('_rt.truthy(' + right.code + ')');
+            left = {
+                code: '((' + lBool + ' !== ' + rBool + ') ? 1 : 0)',
+                isTrueSpecial: false,
+                isBoolInt: true,
+                isDirectVarVal: true
+            };
         }
         return left;
     }
@@ -658,7 +685,12 @@ function transpileTokensToJs(tokens, ctx) {
         let left = parseEquality();
         while (matchOp('&&')) {
             const right = parseEquality();
-            left = { code: '((_rt.truthy(' + left.code + ') && _rt.truthy(' + right.code + ')) ? 1 : 0)', isTrueSpecial: false };
+            left = {
+                code: '((' + wrapTruthyIfNeeded(left) + ' && ' + wrapTruthyIfNeeded(right) + ') ? 1 : 0)',
+                isTrueSpecial: false,
+                isBoolInt: true,
+                isDirectVarVal: true
+            };
         }
         return left;
     }
@@ -674,7 +706,9 @@ function transpileTokensToJs(tokens, ctx) {
                 const rTrue = right.isTrueSpecial ? 'true' : 'false';
                 left = {
                     code: '_rt.eqOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ', ' + lTrue + ', ' + rTrue + ')',
-                    isTrueSpecial: false
+                    isTrueSpecial: false,
+                    isBoolInt: true,
+                    isDirectVarVal: true
                 };
             } else {
                 break;
@@ -702,7 +736,9 @@ function transpileTokensToJs(tokens, ctx) {
         if (ops.length === 1) {
             return {
                 code: '_rt.relOp(' + operands[0].code + ', ' + operands[1].code + ', ' + JSON.stringify(ops[0]) + ')',
-                isTrueSpecial: false
+                isTrueSpecial: false,
+                isBoolInt: true,
+                isDirectVarVal: true
             };
         }
 
@@ -710,7 +746,9 @@ function transpileTokensToJs(tokens, ctx) {
         const valStrs = operands.map(function(o) { return o.code; }).join(', ');
         return {
             code: '_rt.relChain([' + valStrs + '], [' + opStrs + '])',
-            isTrueSpecial: false
+            isTrueSpecial: false,
+            isBoolInt: true,
+            isDirectVarVal: true
         };
     }
 
@@ -721,7 +759,12 @@ function transpileTokensToJs(tokens, ctx) {
             if (t && t.type === 'OP' && (t.value === '<<' || t.value === '>>')) {
                 const op = consume().value;
                 const right = parseAdditive();
-                left = { code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')', isTrueSpecial: false };
+                left = {
+                    code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')',
+                    isTrueSpecial: false,
+                    isBoolInt: false,
+                    isDirectVarVal: true
+                };
             } else {
                 break;
             }
@@ -737,9 +780,19 @@ function transpileTokensToJs(tokens, ctx) {
                 const op = consume().value;
                 const right = parseMultiplicative();
                 if (op === '&') {
-                    left = { code: '(_rt.disp(' + left.code + ') + _rt.disp(' + right.code + '))', isTrueSpecial: false };
+                    left = {
+                        code: '(_rt.disp(' + left.code + ') + _rt.disp(' + right.code + '))',
+                        isTrueSpecial: false,
+                        isBoolInt: false,
+                        isDirectVarVal: false
+                    };
                 } else {
-                    left = { code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')', isTrueSpecial: false };
+                    left = {
+                        code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')',
+                        isTrueSpecial: false,
+                        isBoolInt: false,
+                        isDirectVarVal: true
+                    };
                 }
             } else {
                 break;
@@ -755,7 +808,12 @@ function transpileTokensToJs(tokens, ctx) {
             if (t && t.type === 'OP' && (t.value === '*' || t.value === '/' || t.value === '/.' || t.value === '%')) {
                 const op = consume().value;
                 const right = parseExponentiation();
-                left = { code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')', isTrueSpecial: false };
+                left = {
+                    code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')',
+                    isTrueSpecial: false,
+                    isBoolInt: false,
+                    isDirectVarVal: true
+                };
             } else {
                 break;
             }
@@ -769,7 +827,12 @@ function transpileTokensToJs(tokens, ctx) {
         if (t && t.type === 'OP' && (t.value === '^' || t.value === '**')) {
             consume();
             const right = parseExponentiation();
-            return { code: '_rt.numOp(' + left.code + ', ' + right.code + ', "^")', isTrueSpecial: false };
+            return {
+                code: '_rt.numOp(' + left.code + ', ' + right.code + ', "^")',
+                isTrueSpecial: false,
+                isBoolInt: false,
+                isDirectVarVal: true
+            };
         }
         return left;
     }
@@ -785,9 +848,9 @@ function transpileTokensToJs(tokens, ctx) {
     function parseBraceSliceBody(targetNode) {
         if (matchPunc('}')) {
             if (targetNode.identName) {
-                return { code: toJsDictName(targetNode.identName, ctx), isTrueSpecial: false };
+                return { code: toJsDictName(targetNode.identName, ctx), isTrueSpecial: false, isBoolInt: false, isDirectVarVal: false };
             }
-            return { code: '({})', isTrueSpecial: false };
+            return { code: '({})', isTrueSpecial: false, isBoolInt: false, isDirectVarVal: false };
         }
 
         let startCode = 'null';
@@ -815,7 +878,9 @@ function transpileTokensToJs(tokens, ctx) {
 
         return {
             code: '_rt.strSlice(' + targetNode.code + ', ' + startCode + ', ' + endCode + ', ' + (hasColon ? 'true' : 'false') + ')',
-            isTrueSpecial: false
+            isTrueSpecial: false,
+            isBoolInt: false,
+            isDirectVarVal: !hasColon
         };
     }
 
@@ -825,9 +890,19 @@ function transpileTokensToJs(tokens, ctx) {
             const op = consume().value;
             const operand = parseUnary();
             if (op === '!') {
-                return { code: '(_rt.truthy(' + operand.code + ') ? 0 : 1)', isTrueSpecial: false };
+                return {
+                    code: '(' + wrapTruthyIfNeeded(operand) + ' ? 0 : 1)',
+                    isTrueSpecial: false,
+                    isBoolInt: true,
+                    isDirectVarVal: true
+                };
             } else {
-                return { code: '_rt.numOp(0, ' + operand.code + ', "-")', isTrueSpecial: false };
+                return {
+                    code: '_rt.numOp(0, ' + operand.code + ', "-")',
+                    isTrueSpecial: false,
+                    isBoolInt: false,
+                    isDirectVarVal: true
+                };
             }
         }
         return parsePostfix();
@@ -847,14 +922,22 @@ function transpileTokensToJs(tokens, ctx) {
                     if (!matchPunc(']')) throw new Error('辞書のキー指定に対応する "]" がありません');
                     node = {
                         code: '_rt.dictGet(' + dictCode + ', [' + keys.join(', ') + '])',
-                        isTrueSpecial: false
+                        isTrueSpecial: false,
+                        isBoolInt: false,
+                        isDirectVarVal: false
                     };
                     continue;
                 }
 
                 const arrCode = node.identName ? toJsArrName(node.identName, ctx) : node.code;
                 if (matchPunc(']')) {
-                    node = { code: '_rt.arrClone(' + arrCode + ')', isTrueSpecial: false };
+                    node = {
+                        code: '_rt.arrClone(' + arrCode + ')',
+                        rawArrCode: arrCode,
+                        isTrueSpecial: false,
+                        isBoolInt: false,
+                        isDirectVarVal: false
+                    };
                     continue;
                 }
 
@@ -869,7 +952,9 @@ function transpileTokensToJs(tokens, ctx) {
                         if (!matchPunc(']')) throw new Error('配列の範囲指定に対応する "]" がありません');
                         node = {
                             code: '_rt.arrSlice(' + arrCode + ', ' + firstExpr.code + ', ' + secondCode + ')',
-                            isTrueSpecial: false
+                            isTrueSpecial: false,
+                            isBoolInt: false,
+                            isDirectVarVal: false
                         };
                         continue;
                     }
@@ -881,7 +966,9 @@ function transpileTokensToJs(tokens, ctx) {
                     if (!matchPunc(']')) throw new Error('配列の範囲指定に対応する "]" がありません');
                     node = {
                         code: '_rt.arrSlice(' + arrCode + ', null, ' + secondCode + ')',
-                        isTrueSpecial: false
+                        isTrueSpecial: false,
+                        isBoolInt: false,
+                        isDirectVarVal: false
                     };
                     continue;
                 }
@@ -891,10 +978,22 @@ function transpileTokensToJs(tokens, ctx) {
                     indices.push(parseLogicalOr().code);
                 }
                 if (!matchPunc(']')) throw new Error('配列の要素指定に対応する "]" がありません');
-                node = {
-                    code: '_rt.arrGet(' + arrCode + ', [' + indices.join(', ') + '])',
-                    isTrueSpecial: false
-                };
+                // 1次元配列アクセスは配列を生成しない専用関数 _rt.a1(arr, idx) に直接変換
+                if (indices.length === 1) {
+                    node = {
+                        code: '_rt.a1(' + arrCode + ', ' + indices[0] + ')',
+                        isTrueSpecial: false,
+                        isBoolInt: false,
+                        isDirectVarVal: true
+                    };
+                } else {
+                    node = {
+                        code: '_rt.arrGet(' + arrCode + ', [' + indices.join(', ') + '])',
+                        isTrueSpecial: false,
+                        isBoolInt: false,
+                        isDirectVarVal: false
+                    };
+                }
                 continue;
             }
 
@@ -911,10 +1010,10 @@ function transpileTokensToJs(tokens, ctx) {
 
     function parsePrimary() {
         const t = peek();
-        if (!t) return { code: '""', isTrueSpecial: false };
+        if (!t) return { code: '""', isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true };
 
         if (matchPunc('(')) {
-            if (matchPunc(')')) return { code: '""', isTrueSpecial: false };
+            if (matchPunc(')')) return { code: '""', isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true };
             const inner = parseLogicalOr();
             if (!matchPunc(')')) throw new Error('対応する閉じ括弧 ")" がありません');
             return inner;
@@ -922,26 +1021,31 @@ function transpileTokensToJs(tokens, ctx) {
 
         if (t.type === 'ARRAY_LITERAL_RAW') {
             consume();
-            return { code: transpileArrayLiteralRaw(t.raw, ctx), isTrueSpecial: false };
+            return { code: transpileArrayLiteralRaw(t.raw, ctx), isTrueSpecial: false, isBoolInt: false, isDirectVarVal: false };
         }
 
         if (t.type === 'JSON_LITERAL') {
             consume();
-            return { code: '_rt.parseJsonOrEmpty(' + JSON.stringify(t.raw) + ')', isTrueSpecial: false };
+            return { code: '_rt.parseJsonOrEmpty(' + JSON.stringify(t.raw) + ')', isTrueSpecial: false, isBoolInt: false, isDirectVarVal: false };
         }
 
         if (t.type === 'STRING') {
             consume();
-            return { code: JSON.stringify(t.value), isTrueSpecial: t.isTrueLiteral === true };
+            const isDirect = !isCanonicalSafeIntLiteral(t.value);
+            return {
+                code: JSON.stringify(t.value),
+                isTrueSpecial: t.isTrueLiteral === true,
+                isBoolInt: false,
+                isDirectVarVal: isDirect
+            };
         }
 
         if (t.type === 'NUMBER') {
             consume();
-            // 15桁以下の安全な整数リテラルは直接 JS の number 型として出力
             if (isCanonicalSafeIntLiteral(t.value)) {
-                return { code: t.value, isTrueSpecial: false };
+                return { code: t.value, isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true };
             }
-            return { code: JSON.stringify(t.value), isTrueSpecial: false };
+            return { code: JSON.stringify(t.value), isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true };
         }
 
         if (t.type === 'IDENT') {
@@ -960,6 +1064,9 @@ function transpileTokensToJs(tokens, ctx) {
                 }
 
                 const normFn = normalizeFunctionName(lower);
+                if (ctx && ctx.usedBuiltins) {
+                    ctx.usedBuiltins.add(normFn);
+                }
 
                 if (GAME_GFX_FUNCS.has(normFn) || (normFn === 'keys' && argNodes.length === 0)) {
                     ctx.needsGameRuntime = true;
@@ -971,22 +1078,30 @@ function transpileTokensToJs(tokens, ctx) {
                     const getterCode = (firstArg && firstArg.identName) ? ('() => ' + toJsVarName(vKey, ctx)) : ('() => ' + (firstArg ? firstArg.code : '""'));
                     return {
                         code: '_rt.' + normFn + '(' + JSON.stringify(vKey) + ', ' + getterCode + ')',
-                        isTrueSpecial: false
+                        isTrueSpecial: false,
+                        isBoolInt: (normFn === 'changed'),
+                        isDirectVarVal: true
                     };
                 }
 
                 if (ctx.userFunctions.has(lower) && !BUILTIN_FUNCTION_NAMES.has(normFn)) {
                     const jsArgs = argNodes.map(function(a) {
+                        if (a.rawArrCode) return a.rawArrCode;
                         return resolveIdentifierNodeAsCollectionOrVar(a, ctx);
                     });
                     const callExpr = toJsFuncName(lower) + '(' + jsArgs.join(', ') + ')';
                     return {
                         code: ctx.isAsyncMode ? ('(await ' + callExpr + ')') : callExpr,
-                        isTrueSpecial: false
+                        isTrueSpecial: false,
+                        isBoolInt: false,
+                        isDirectVarVal: false
                     };
                 }
 
                 const jsArgs = argNodes.map(function(a) {
+                    if (a.rawArrCode) {
+                        return a.rawArrCode;
+                    }
                     if (a.identName) {
                         if (normFn === 'has' || normFn === 'keys' || normFn === 'json') {
                             return toJsDictName(a.identName, ctx);
@@ -996,28 +1111,47 @@ function transpileTokensToJs(tokens, ctx) {
                     return a.code;
                 });
 
+                const isBoolFn = (normFn === 'not' || normFn === 'has' || normFn === 'key' || normFn === 'key_down' || normFn === 'key_up');
+                const isDirectFn = isBoolFn || ['abs', 'sqrt', 'round', 'floor', 'ceil', 'trunc', 'fix', 'min', 'max', 'sum', 'gcd', 'lcm', 'base', 'clamp', 'dist', 'sin', 'cos', 'tan', 'dx', 'dy', 'atan2', 'angle', 'band', 'bor', 'bxor', 'bnot', 'len', 'find', 'bs', 'ord', 'big', 'num'].indexOf(normFn) !== -1;
+
+                // 頻出組み込み関数は _rt.f_<name>(...) でダイレクト呼び出し
+                if (DIRECT_BUILTIN_FUNCS.has(normFn)) {
+                    return {
+                        code: '_rt.f_' + normFn + '(' + jsArgs.join(', ') + ')',
+                        isTrueSpecial: false,
+                        isBoolInt: isBoolFn,
+                        isDirectVarVal: isDirectFn
+                    };
+                }
+
                 return {
                     code: '_rt.fn(' + JSON.stringify(normFn) + ', [' + jsArgs.join(', ') + '])',
-                    isTrueSpecial: false
+                    isTrueSpecial: false,
+                    isBoolInt: isBoolFn,
+                    isDirectVarVal: isDirectFn
                 };
             }
 
-            if (lower === 'true') return { code: '1', isTrueSpecial: true, identName: 'true' };
-            if (lower === 'false') return { code: '0', isTrueSpecial: false, identName: 'false' };
+            if (lower === 'true') return { code: '1', isTrueSpecial: true, identName: 'true', isBoolInt: true, isDirectVarVal: true };
+            if (lower === 'false') return { code: '0', isTrueSpecial: false, identName: 'false', isBoolInt: true, isDirectVarVal: true };
 
             if (ctx.needsGameRuntime && GAME_SYS_VARS.has(lower) && !(ctx.inFunction && ctx.paramSet && ctx.paramSet.has(lower))) {
                 const backingVar = toJsVarName(lower, ctx);
                 return {
                     code: '_rt.getSysVar(' + JSON.stringify(lower) + ', ' + backingVar + ')',
                     isTrueSpecial: false,
-                    identName: lower
+                    identName: lower,
+                    isBoolInt: false,
+                    isDirectVarVal: true
                 };
             }
 
             return {
                 code: toJsVarName(lower, ctx),
                 isTrueSpecial: false,
-                identName: lower
+                identName: lower,
+                isBoolInt: false,
+                isDirectVarVal: true
             };
         }
 
@@ -1028,15 +1162,27 @@ function transpileTokensToJs(tokens, ctx) {
     if (pos < tokens.length) {
         throw new Error('式の途中に解釈できない部分があります: ' + tokens[pos].value);
     }
-    return res.code;
+    return res;
+}
+
+function transpileExpressionToJsNode(exprStr, ctx) {
+    const s = cleanText(exprStr);
+    if (s === '') return { code: '""', isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true };
+    const tokens = tokenizeExpressionForTranspile(s);
+    if (tokens.length === 0) return { code: '""', isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true };
+    return transpileTokensToJsNode(tokens, ctx);
 }
 
 function transpileExpressionToJs(exprStr, ctx) {
-    const s = cleanText(exprStr);
-    if (s === '') return '""';
-    const tokens = tokenizeExpressionForTranspile(s);
-    if (tokens.length === 0) return '""';
-    return transpileTokensToJs(tokens, ctx);
+    return transpileExpressionToJsNode(exprStr, ctx).code;
+}
+
+function transpileConditionToJs(exprStr, ctx, invert) {
+    const node = transpileExpressionToJsNode(exprStr, ctx);
+    if (node.isBoolInt) {
+        return invert ? ('!' + node.code) : node.code;
+    }
+    return (invert ? '!_rt.truthy(' : '_rt.truthy(') + node.code + ')';
 }
 
 // ==========================================
@@ -1121,7 +1267,9 @@ function tryTranspileBracketAssignment(trimmed, ctx) {
     if (insideBracket === '') {
         if (op === '=') {
             if (rhsRaw === '') return jsArr + ' = [];';
-            return jsArr + ' = _rt.toArray(' + transpileExpressionToJs(rhsRaw, ctx) + ');';
+            const rhsNode = transpileExpressionToJsNode(rhsRaw, ctx);
+            if (rhsNode.rawArrCode) return jsArr + ' = _rt.arrClone(' + rhsNode.rawArrCode + ');';
+            return jsArr + ' = _rt.toArray(' + rhsNode.code + ');';
         }
         if (op === '+=') {
             const rhsCode = rhsRaw === '' ? '""' : transpileExpressionToJs(rhsRaw, ctx);
@@ -1161,8 +1309,16 @@ function tryTranspileVariableAssignment(trimmed, ctx) {
 
     let assignStmt = '';
     if (op === '=') {
-        if (rhsRaw === '') assignStmt = jsVar + ' = "";';
-        else assignStmt = jsVar + ' = _rt.toVarStr(' + transpileExpressionToJs(rhsRaw, ctx) + ');';
+        if (rhsRaw === '') {
+            assignStmt = jsVar + ' = "";';
+        } else {
+            const rhsNode = transpileExpressionToJsNode(rhsRaw, ctx);
+            if (rhsNode.isDirectVarVal) {
+                assignStmt = jsVar + ' = ' + rhsNode.code + ';';
+            } else {
+                assignStmt = jsVar + ' = _rt.toVarStr(' + rhsNode.code + ');';
+            }
+        }
     } else if (op === '&=') {
         const rhsCode = rhsRaw === '' ? '""' : transpileExpressionToJs(rhsRaw, ctx);
         assignStmt = jsVar + ' = _rt.disp(' + curExpr + ') + _rt.disp(' + rhsCode + ');';
@@ -1321,17 +1477,17 @@ function transpileStatementToJs(stmtRaw, lineIdx, indent, ctx) {
     if (cmdLower === 'if') {
         const paren = extractParenHead(restTrimmed);
         if (!paren || paren.after === '') return '';
-        const condCode = transpileExpressionToJs(paren.inside, ctx);
+        const condJs = transpileConditionToJs(paren.inside, ctx, false);
         const bodyCode = transpileInlineStatementsToJs(paren.after, lineIdx, indent + '    ', ctx);
-        return indent + 'if (_rt.truthy(' + condCode + ')) {\n' + bodyCode + '\n' + indent + '}';
+        return indent + 'if (' + condJs + ') {\n' + bodyCode + '\n' + indent + '}';
     }
 
     if (cmdLower === 'else' && restTrimmed.startsWith('(')) {
         const paren = extractParenHead(restTrimmed);
         if (!paren || paren.after === '') return '';
-        const condCode = transpileExpressionToJs(paren.inside, ctx);
+        const condJs = transpileConditionToJs(paren.inside, ctx, true);
         const bodyCode = transpileInlineStatementsToJs(paren.after, lineIdx, indent + '    ', ctx);
-        return indent + 'if (!_rt.truthy(' + condCode + ')) {\n' + bodyCode + '\n' + indent + '}';
+        return indent + 'if (' + condJs + ') {\n' + bodyCode + '\n' + indent + '}';
     }
 
     if (cmdLower === 'for') {
@@ -1346,7 +1502,6 @@ function transpileStatementToJs(stmtRaw, lineIdx, indent, ctx) {
         } else {
             const jsLoopVar = toJsVarName(parts[0], ctx);
             countExpr = transpileExpressionToJs(parts[1], ctx);
-            // String(...) に変換せず number のまま保持
             varAssignLine = indent + '    ' + jsLoopVar + ' = _iter_' + loopId + ';\n';
         }
         const inlineBlk = { type: 'for', jsLabel: null };
@@ -1361,13 +1516,13 @@ function transpileStatementToJs(stmtRaw, lineIdx, indent, ctx) {
     if (cmdLower === 'while') {
         const paren = extractParenHead(restTrimmed);
         if (!paren || paren.after === '') return '';
-        const condCode = transpileExpressionToJs(paren.inside, ctx);
+        const condJs = transpileConditionToJs(paren.inside, ctx, false);
         const inlineBlk = { type: 'while', jsLabel: null };
         ctx.inlineLoopStack.push(inlineBlk);
         const bodyCode = transpileInlineStatementsToJs(paren.after, lineIdx, indent + '    ', ctx);
         ctx.inlineLoopStack.pop();
         const labelPrefix = inlineBlk.jsLabel ? (inlineBlk.jsLabel + ': ') : '';
-        return indent + labelPrefix + 'while (_rt.truthy(' + condCode + ')) {\n' + bodyCode + '\n' + indent + '}';
+        return indent + labelPrefix + 'while (' + condJs + ') {\n' + bodyCode + '\n' + indent + '}';
     }
 
     if (cmdLower === 'after') {
@@ -1521,7 +1676,7 @@ function transpileStatementToJs(stmtRaw, lineIdx, indent, ctx) {
         if (cmdLower === 'rev') {
             if (isArr) return indent + toJsArrName(firstTarget, ctx) + '.reverse();';
             const jsVar = toJsVarName(firstTarget, ctx);
-            return indent + jsVar + ' = Array.from(_rt.disp(' + jsVar + ')).reverse().join("");';
+            return indent + jsVar + ' = _rt.fn("rev", [' + jsVar + ']);';
         }
 
         const nCode = (parsed.optStr !== null && cleanText(parsed.optStr) !== '')
@@ -1655,7 +1810,7 @@ function transpileStatementToJs(stmtRaw, lineIdx, indent, ctx) {
     if (cmdLower === 'watch') {
         const parsed = parseCommandOptionAndTarget(rest);
         const enableCode = (parsed.optStr !== null && cleanText(parsed.optStr) !== '')
-            ? ('_rt.truthy(' + transpileExpressionToJs(parsed.optStr, ctx) + ')')
+            ? transpileConditionToJs(parsed.optStr, ctx, false)
             : 'true';
         const targets = splitCommandTargetArgs(parsed.targetStr);
         const lines = [];
@@ -1749,11 +1904,11 @@ function transpileBlockRangeToJs(lines, startIdx, endIdx, cfStructure, indent, c
                 const combinedBody = innerLines.join('\n');
 
                 if (bIdx === 0) {
-                    const condCode = transpileExpressionToJs(br.condExpr, ctx);
-                    branchChunks.push('if (_rt.truthy(' + condCode + ')) {\n' + combinedBody + '\n' + indent + '}');
+                    const condJs = transpileConditionToJs(br.condExpr, ctx, false);
+                    branchChunks.push('if (' + condJs + ') {\n' + combinedBody + '\n' + indent + '}');
                 } else if (br.kind === 'elseif') {
-                    const condCode = transpileExpressionToJs(br.condExpr, ctx);
-                    branchChunks.push(' else if (_rt.truthy(' + condCode + ')) {\n' + combinedBody + '\n' + indent + '}');
+                    const condJs = transpileConditionToJs(br.condExpr, ctx, false);
+                    branchChunks.push(' else if (' + condJs + ') {\n' + combinedBody + '\n' + indent + '}');
                 } else {
                     branchChunks.push(' else {\n' + combinedBody + '\n' + indent + '}');
                 }
@@ -1767,10 +1922,10 @@ function transpileBlockRangeToJs(lines, startIdx, endIdx, cfStructure, indent, c
 
         if (info.kind === 'else_cond_multi') {
             const blk = info.block;
-            const condCode = transpileExpressionToJs(info.condExpr, ctx);
+            const condJs = transpileConditionToJs(info.condExpr, ctx, true);
             const subBody = transpileBlockRangeToJs(lines, idx + 1, blk.endLine - 1, cfStructure, indent + '    ', ctx);
             const labelPrefix = blk.jsLabel ? (blk.jsLabel + ': ') : '';
-            outLines.push(indent + labelPrefix + 'if (!_rt.truthy(' + condCode + ')) {\n' + subBody + '\n' + indent + '}');
+            outLines.push(indent + labelPrefix + 'if (' + condJs + ') {\n' + subBody + '\n' + indent + '}');
             idx = blk.endLine + 1;
             continue;
         }
@@ -1787,7 +1942,6 @@ function transpileBlockRangeToJs(lines, startIdx, endIdx, cfStructure, indent, c
             } else {
                 const jsLoopVar = toJsVarName(parts[0], ctx);
                 countExpr = transpileExpressionToJs(parts[1], ctx);
-                // String(...) に変換せず number のまま保持
                 varAssignLine = indent + '    ' + jsLoopVar + ' = _iter_' + loopId + ';\n';
             }
 
@@ -1803,10 +1957,10 @@ function transpileBlockRangeToJs(lines, startIdx, endIdx, cfStructure, indent, c
 
         if (info.kind === 'while_multi') {
             const blk = info.block;
-            const condCode = transpileExpressionToJs(info.condExpr, ctx);
+            const condJs = transpileConditionToJs(info.condExpr, ctx, false);
             const subBody = transpileBlockRangeToJs(lines, idx + 1, blk.endLine - 1, cfStructure, indent + '    ', ctx);
             const labelPrefix = blk.jsLabel ? (blk.jsLabel + ': ') : '';
-            outLines.push(indent + labelPrefix + 'while (_rt.truthy(' + condCode + ')) {\n' + subBody + '\n' + indent + '}');
+            outLines.push(indent + labelPrefix + 'while (' + condJs + ') {\n' + subBody + '\n' + indent + '}');
             idx = blk.endLine + 1;
             continue;
         }
@@ -1841,6 +1995,7 @@ function transpileUserFunctionToJs(funInfo, bodyLines, parentCf, parentCtx) {
         inFunction: true,
         isAsyncMode: parentCtx.isAsyncMode,
         needsGameRuntime: parentCtx.needsGameRuntime,
+        usedBuiltins: parentCtx.usedBuiltins,
         paramSet: new Set(funInfo.params),
         localVars: new Set(),
         localArrays: new Set(),
@@ -1899,11 +2054,25 @@ function transpileUserFunctionToJs(funInfo, bodyLines, parentCf, parentCtx) {
 }
 
 // ==========================================
-// 6. CASIC スタンドアロンJSランタイム生成（number直接保持 & _ParsedNum廃止版）
+// 6. CASIC スタンドアロンJSランタイム生成（a1 / f_* ダイレクト関数 / _TOK_RE 内蔵）
 // ==========================================
 
-function buildStandaloneRuntimeJsCode(initialInputStr, importedTextsMap, includeGameSubsystems) {
+function buildStandaloneRuntimeJsCode(initialInputStr, importedTextsMap, includeGameSubsystems, usedBuiltinsSet) {
     const cleanInitInput = String(initialInputStr || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+    const used = usedBuiltinsSet || new Set();
+
+    const needHash64 = used.has('hash') || used.has('hrand') || used.has('hrand.');
+    const needHrand = used.has('hrand') || used.has('hrand.');
+    const needMd5 = used.has('md5');
+    const needSha256 = used.has('sha256');
+    const needBetween = used.has('between_get') || used.has('between_replace') || used.has('between_list');
+    const needUnescape = used.has('unescape');
+    const needBase64 = used.has('base64');
+    const needUnbase64 = used.has('unbase64');
+    const needSqueeze = used.has('squeeze');
+    const needAt = used.has('at');
+    const needGcdLcm = used.has('gcd') || used.has('lcm');
+    const needBase = used.has('base');
 
     const headerLines = [
 '// ==========================================',
@@ -1913,6 +2082,8 @@ includeGameSubsystems
 '// ==========================================',
 'const _rt = (() => {',
 '    const _CHAR_FW_SP = "\\u3000";',
+'    const _SURROGATE_RE = /[\\uD800-\\uDFFF]/;',
+'    const _TOK_RE = /[^\\s\\u3000]+/g;',
 '    const _FILES = ' + JSON.stringify(importedTextsMap || {}) + ';',
 '    let _rawInput = ' + JSON.stringify(cleanInitInput) + ';',
 '    if (typeof process !== "undefined" && process.stdin && typeof require === "function") {',
@@ -1926,7 +2097,8 @@ includeGameSubsystems
 '    let _afterTasks = [], _watched = {}, _saveStore = {};',
 '    let _gameMode = false;',
 '    const _EXIT_SIGNAL = { __casicExit: true };',
-'    const _now = () => (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();'
+'    const _now = () => (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();',
+'    function hasSurrogate(s) { return _SURROGATE_RE.test(s); }'
     ];
 
     const gameSubsystemLines = includeGameSubsystems ? [
@@ -2198,7 +2370,7 @@ includeGameSubsystems
 
     const coreLines = [
 '',
-'    // --- 文字・数値（number直接保持 & _ParsedNum廃止）・コレクション基本操作 ---',
+'    // --- 文字・数値（number直接保持）・コレクション基本操作 ---',
 '    function isSpace(ch) { return ch === " " || ch === "\\t" || ch === _CHAR_FW_SP; }',
 '    function isDelim(ch) { return isSpace(ch) || ch === "\\n"; }',
 '    function isDigit(ch) { if (!ch) return false; const c = ch.charCodeAt(0); return c >= 48 && c <= 57; }',
@@ -2514,12 +2686,37 @@ includeGameSubsystems
 '        return (op === "!=" || op === "<>") ? (eq ? 0 : 1) : (eq ? 1 : 0);',
 '    }',
 '    function strSlice(target, st, ed, hasColon) {',
-'        const chars = Array.from(disp(target)), len = chars.length; if (len === 0) return "";',
-'        if (!hasColon) { let idx = st !== null ? toInt(st) : 1; if (idx < 0) idx = len + 1 + idx; return (idx < 1 || idx > len) ? "" : chars[idx - 1]; }',
+'        const s = disp(target), sLen = s.length;',
+'        if (sLen === 0) return "";',
+'        if (!hasSurrogate(s)) {',
+'            if (!hasColon) {',
+'                let idx = st !== null ? toInt(st) : 1;',
+'                if (idx < 0) idx = sLen + 1 + idx;',
+'                if (idx < 1 || idx > sLen) return "";',
+'                const ch = s[idx - 1], c = ch.charCodeAt(0);',
+'                return (c >= 48 && c <= 57) ? (c - 48) : ch;',
+'            }',
+'            let rSt = st !== null ? toInt(st) : 1, rEd = ed !== null ? toInt(ed) : sLen;',
+'            if (rSt < 0) rSt = sLen + 1 + rSt; if (rEd < 0) rEd = sLen + 1 + rEd;',
+'            const sIdx = Math.max(1, rSt), eIdx = Math.min(sLen, rEd);',
+'            return (sIdx > eIdx || sIdx > sLen || eIdx < 1) ? "" : s.slice(sIdx - 1, eIdx);',
+'        }',
+'        const chars = Array.from(s), len = chars.length;',
+'        if (!hasColon) {',
+'            let idx = st !== null ? toInt(st) : 1;',
+'            if (idx < 0) idx = len + 1 + idx;',
+'            if (idx < 1 || idx > len) return "";',
+'            const ch = chars[idx - 1], c = ch.charCodeAt(0);',
+'            return (ch.length === 1 && c >= 48 && c <= 57) ? (c - 48) : ch;',
+'        }',
 '        let rSt = st !== null ? toInt(st) : 1, rEd = ed !== null ? toInt(ed) : len;',
 '        if (rSt < 0) rSt = len + 1 + rSt; if (rEd < 0) rEd = len + 1 + rEd;',
 '        const sIdx = Math.max(1, rSt), eIdx = Math.min(len, rEd);',
 '        return (sIdx > eIdx || sIdx > len || eIdx < 1) ? "" : chars.slice(sIdx - 1, eIdx).join("");',
+'    }',
+'    function a1(arr, i) {',
+'        const idx = typeof i === "number" ? (i | 0) : toInt(i);',
+'        return (idx >= 1 && idx <= arr.length) ? arr[idx - 1] : "";',
 '    }',
 '    function arrSlice(arr, st, ed) {',
 '        if (!Array.isArray(arr)) return [];',
@@ -2569,19 +2766,24 @@ includeGameSubsystems
 '    }',
 '    function dictMerge(d, addObj) { if (isDict(addObj)) for (const k of Object.keys(addObj)) d[k] = addObj[k]; }',
 '',
-'    // --- 入出力・ソート・配列操作 ---',
+'    // --- 入出力（_TOK_RE 正規表現スキャン）・ソート・配列操作 (O(N) Set uniq 内蔵) ---',
 '    function readNextTok(sep, adv) {',
 '        let p = _inPtr; if (p >= _rawInput.length) return { token: "", eof: true };',
 '        if (sep === null || sep === undefined) {',
-'            while (p < _rawInput.length && isDelim(_rawInput[p])) p++;',
-'            if (p >= _rawInput.length) { if (adv) _inPtr = _rawInput.length; return { token: "", eof: true }; }',
-'            const st = p; while (p < _rawInput.length && !isDelim(_rawInput[p])) p++;',
-'            if (adv) _inPtr = p < _rawInput.length ? p + 1 : p;',
-'            return { token: _rawInput.slice(st, p), eof: false };',
+'            _TOK_RE.lastIndex = p;',
+'            const m = _TOK_RE.exec(_rawInput);',
+'            if (!m) { if (adv) _inPtr = _rawInput.length; return { token: "", eof: true }; }',
+'            if (adv) {',
+'                const endIdx = m.index + m[0].length;',
+'                _inPtr = endIdx < _rawInput.length ? endIdx + 1 : _rawInput.length;',
+'            }',
+'            return { token: m[0], eof: false };',
 '        }',
 '        const s = String(sep);',
 '        if (s === "") {',
-'            const ch = Array.from(_rawInput.slice(p))[0]; if (!ch) return { token: "", eof: true };',
+'            const rem = _rawInput.slice(p);',
+'            const ch = hasSurrogate(rem) ? Array.from(rem)[0] : rem[0];',
+'            if (!ch) return { token: "", eof: true };',
 '            if (adv) _inPtr = p + ch.length; return { token: ch, eof: false };',
 '        }',
 '        const idx = _rawInput.indexOf(s, p);',
@@ -2608,7 +2810,8 @@ includeGameSubsystems
 '    }',
 '    function charin(n, adv = true) {',
 '        const cnt = Math.max(0, toInt(n)); if (_inPtr >= _rawInput.length || cnt <= 0) return "";',
-'        const res = Array.from(_rawInput.slice(_inPtr)).slice(0, cnt).join("");',
+'        const rem = _rawInput.slice(_inPtr);',
+'        const res = hasSurrogate(rem) ? Array.from(rem).slice(0, cnt).join("") : rem.slice(0, cnt);',
 '        if (adv) _inPtr += res.length; return res;',
 '    }',
 '    function allin() { return _inPtr >= _rawInput.length ? "" : _rawInput.slice(_inPtr); }',
@@ -2647,7 +2850,8 @@ includeGameSubsystems
 '        return sa < sb ? -1 : (sa > sb ? 1 : 0);',
 '    }',
 '    function cmdSortStr(v, n) {',
-'        const ch = Array.from(disp(v)), lim = n === null ? ch.length : Math.min(ch.length, Math.max(0, toInt(n)));',
+'        const s = disp(v), ch = hasSurrogate(s) ? Array.from(s) : s.split("");',
+'        const lim = n === null ? ch.length : Math.min(ch.length, Math.max(0, toInt(n)));',
 '        return ch.slice(0, lim).sort().concat(ch.slice(lim)).join("");',
 '    }',
 '    function cmdSortArrays(mode, n, arrs) {',
@@ -2683,7 +2887,34 @@ includeGameSubsystems
 '        const next = []; for (let i = 0; i < arr.length; i++) { const ob = i + 1; if (ob >= n1 && ob <= n2 && valEq(arr[i], val)) continue; next.push(arr[i]); }',
 '        arr.length = 0; for (const x of next) arr.push(x);',
 '    }',
-'    function cmdUniq(arr) { const u = []; for (const x of arr) if (!u.some(e => valEq(e, x))) u.push(x); arr.length = 0; for (const x of u) arr.push(x); }',
+'    function _uniqKey(v) {',
+'        if (typeof v === "number") {',
+'            if (Number.isInteger(v)) return "N:" + (v === 0 ? "0" : String(v));',
+'            if (!Number.isFinite(v)) return v < 0 ? "N:-inf" : "N:inf";',
+'            return "N:" + normDec(String(v));',
+'        }',
+'        if (Array.isArray(v) || isDict(v)) return "O:" + JSON.stringify(v);',
+'        const s = String(v ?? "");',
+'        if (isNumLit(s)) {',
+'            const c = clean(s);',
+'            if (isInfStr(c)) return c.startsWith("-") ? "N:-inf" : "N:inf";',
+'            return "N:" + normDec(c);',
+'        }',
+'        return "S:" + disp(s);',
+'    }',
+'    function _uniqArr(a) {',
+'        const seen = new Set(), u = [];',
+'        for (let i = 0; i < a.length; i++) {',
+'            const x = a[i], k = _uniqKey(x);',
+'            if (!seen.has(k)) { seen.add(k); u.push(x); }',
+'        }',
+'        return u;',
+'    }',
+'    function cmdUniq(arr) {',
+'        const u = _uniqArr(arr);',
+'        arr.length = 0;',
+'        for (let i = 0; i < u.length; i++) arr.push(u[i]);',
+'    }',
 '    function cmdRename(d, oldK, newK) {',
 '        const ok = disp(oldK), nk = disp(newK); if (!Object.prototype.hasOwnProperty.call(d, ok)) return d;',
 '        const out = {}; for (const k of Object.keys(d)) out[k === ok ? nk : k] = d[k]; return out;',
@@ -2718,6 +2949,95 @@ includeGameSubsystems
 '        else { assignCb(""); fetch(u).then(r => r.ok ? r.text() : "").then(t => assignCb(t)).catch(() => {}); }',
 '    }'
     ] : [];
+
+    const optionalHelpers = [];
+    if (needHash64) {
+        optionalHelpers.push(
+'    function _hash64(str) {',
+'        const b = new TextEncoder().encode(String(str)); let h = 14695981039346656037n; const p = 1099511628211n, m = 18446744073709551615n;',
+'        for (let i = 0; i < b.length; i++) { h ^= BigInt(b[i]); h = (h * p) & m; }',
+'        h ^= h >> 30n; h = (h * 13787848793156543929n) & m; h ^= h >> 27n; h = (h * 10723151780598845931n) & m; h ^= h >> 31n; return h;',
+'    }'
+        );
+    }
+    if (needHrand) {
+        optionalHelpers.push('    function _hrand01(str) { return Number(_hash64(str) >> 11n) / 9007199254740992; }');
+    }
+    if (needMd5) {
+        optionalHelpers.push(
+'    function _md5(str) {',
+'        if (typeof computeMd5Hex === "function") return computeMd5Hex(str);',
+'        const bytes = new TextEncoder().encode(String(str)), bitLen = bytes.length * 8, padLen = (((bytes.length + 8) >>> 6) + 1) << 6;',
+'        const buf = new Uint8Array(padLen); buf.set(bytes); buf[bytes.length] = 0x80;',
+'        const view = new DataView(buf.buffer); view.setUint32(padLen - 8, bitLen >>> 0, true); view.setUint32(padLen - 4, Math.floor(bitLen / 4294967296) >>> 0, true);',
+'        const K = new Uint32Array(64); for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;',
+'        const S = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];',
+'        let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;',
+'        for (let off = 0; off < padLen; off += 64) {',
+'            let A = a0, B = b0, C = c0, D = d0;',
+'            for (let i = 0; i < 64; i++) {',
+'                let F = 0, g = 0;',
+'                if (i < 16) { F = (B & C) | (~B & D); g = i; } else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }',
+'                else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; } else { F = C ^ (B | ~D); g = (7 * i) % 16; }',
+'                F = (F + A + K[i] + view.getUint32(off + g * 4, true)) | 0; A = D; D = C; C = B; B = (B + ((F << S[i]) | (F >>> (32 - S[i])))) | 0;',
+'            }',
+'            a0 = (a0 + A) | 0; b0 = (b0 + B) | 0; c0 = (c0 + C) | 0; d0 = (d0 + D) | 0;',
+'        }',
+'        const ob = new ArrayBuffer(16), ov = new DataView(ob); ov.setUint32(0, a0, true); ov.setUint32(4, b0, true); ov.setUint32(8, c0, true); ov.setUint32(12, d0, true);',
+'        return Array.from(new Uint8Array(ob)).map(b => b.toString(16).padStart(2, "0")).join("");',
+'    }'
+        );
+    }
+    if (needSha256) {
+        optionalHelpers.push(
+'    function _sha256(str) {',
+'        if (typeof computeSha256Hex === "function") return computeSha256Hex(str);',
+'        const bytes = new TextEncoder().encode(String(str)), bitLen = bytes.length * 8, padLen = (((bytes.length + 8) >>> 6) + 1) << 6;',
+'        const buf = new Uint8Array(padLen); buf.set(bytes); buf[bytes.length] = 0x80;',
+'        const view = new DataView(buf.buffer); view.setUint32(padLen - 8, Math.floor(bitLen / 4294967296) >>> 0, false); view.setUint32(padLen - 4, bitLen >>> 0, false);',
+'        const K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];',
+'        const H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19], W = new Uint32Array(64), rotr = (n, x) => (x >>> n) | (x << (32 - n));',
+'        for (let off = 0; off < padLen; off += 64) {',
+'            for (let i = 0; i < 16; i++) W[i] = view.getUint32(off + i * 4, false);',
+'            for (let i = 16; i < 64; i++) W[i] = (W[i - 16] + (rotr(7, W[i - 15]) ^ rotr(18, W[i - 15]) ^ (W[i - 15] >>> 3)) + W[i - 7] + (rotr(17, W[i - 2]) ^ rotr(19, W[i - 2]) ^ (W[i - 2] >>> 10))) >>> 0;',
+'            let [a, b, c, d, e, f, g, h] = H;',
+'            for (let i = 0; i < 64; i++) {',
+'                const t1 = (h + (rotr(6, e) ^ rotr(11, e) ^ rotr(25, e)) + ((e & f) ^ (~e & g)) + K[i] + W[i]) >>> 0;',
+'                const t2 = ((rotr(2, a) ^ rotr(13, a) ^ rotr(22, a)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;',
+'                h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;',
+'            }',
+'            H[0]=(H[0]+a)>>>0; H[1]=(H[1]+b)>>>0; H[2]=(H[2]+c)>>>0; H[3]=(H[3]+d)>>>0; H[4]=(H[4]+e)>>>0; H[5]=(H[5]+f)>>>0; H[6]=(H[6]+g)>>>0; H[7]=(H[7]+h)>>>0;',
+'        }',
+'        return H.map(x => x.toString(16).padStart(8, "0")).join("");',
+'    }'
+        );
+    }
+    if (needBetween) {
+        optionalHelpers.push(
+'    function _betweenPairs(s1, s2, s3) {',
+'        if (!s2 || !s3) return [];',
+'        if (s2 === s3) {',
+'            const pos = []; let p = 0; while (p <= s1.length - s2.length) { const idx = s1.indexOf(s2, p); if (idx === -1) break; pos.push(idx); p = idx + s2.length; }',
+'            const res = []; for (let i = 0; i + 1 < pos.length; i += 2) res.push({ openStart: pos[i], openEnd: pos[i] + s2.length, closeStart: pos[i + 1], closeEnd: pos[i + 1] + s3.length, children: [], parent: null });',
+'            return res;',
+'        }',
+'        const st = [], pairs = []; let i = 0;',
+'        while (i < s1.length) {',
+'            const mo = s1.startsWith(s2, i), mc = s1.startsWith(s3, i);',
+'            if (mo && (!mc || s2.length >= s3.length)) { st.push({ s: i, e: i + s2.length }); i += s2.length; }',
+'            else if (mc) { if (st.length) { const op = st.pop(); pairs.push({ openStart: op.s, openEnd: op.e, closeStart: i, closeEnd: i + s3.length, children: [], parent: null }); } i += s3.length; }',
+'            else i++;',
+'        }',
+'        return pairs;',
+'    }'
+        );
+    }
+    if (needGcdLcm) {
+        optionalHelpers.push(
+'    function bigGcd(a, b) { let x = a < 0n ? -a : a, y = b < 0n ? -b : b; while (y !== 0n) { const t = x % y; x = y; y = t; } return x; }',
+'    function bigLcm(a, b) { if (a === 0n || b === 0n) return 0n; const x = a < 0n ? -a : a, y = b < 0n ? -b : b; return (x / bigGcd(x, y)) * y; }'
+        );
+    }
 
     const tickAndBuiltinLines = [
 '    function watch(en, key, getter) { if (en) _watched[key] = { prevVal: getter(), getter }; else delete _watched[key]; }',
@@ -2755,111 +3075,134 @@ includeGameSubsystems
 '        return "";',
 '    }',
 '    function exit() { throw _EXIT_SIGNAL; }',
+        optionalHelpers.join('\n'),
 '',
-'    // --- ハッシュ・文字列高度ヘルパー ---',
-'    function _hash64(str) {',
-'        const b = new TextEncoder().encode(String(str)); let h = 14695981039346656037n; const p = 1099511628211n, m = 18446744073709551615n;',
-'        for (let i = 0; i < b.length; i++) { h ^= BigInt(b[i]); h = (h * p) & m; }',
-'        h ^= h >> 30n; h = (h * 13787848793156543929n) & m; h ^= h >> 27n; h = (h * 10723151780598845931n) & m; h ^= h >> 31n; return h;',
+'    // --- 頻出組み込み関数ダイレクト実装 (_rt.f_*) ---',
+'    function f_abs(v) {',
+'        if (typeof v === "number") return Math.abs(v);',
+'        const r = numRank(v);',
+'        if (r === 2) { const b = toBig(v); return (b < 0n ? -b : b).toString() + "n"; }',
+'        if (r === 3) return fmtFloat(Math.abs(toNum(v)));',
+'        const res = Math.abs(toNum(v));',
+'        return Number.isSafeInteger(res) ? res : String(res);',
 '    }',
-'    function _hrand01(str) { return Number(_hash64(str) >> 11n) / 9007199254740992; }',
-'    function _md5(str) {',
-'        if (typeof computeMd5Hex === "function") return computeMd5Hex(str);',
-'        const bytes = new TextEncoder().encode(String(str)), bitLen = bytes.length * 8, padLen = (((bytes.length + 8) >>> 6) + 1) << 6;',
-'        const buf = new Uint8Array(padLen); buf.set(bytes); buf[bytes.length] = 0x80;',
-'        const view = new DataView(buf.buffer); view.setUint32(padLen - 8, bitLen >>> 0, true); view.setUint32(padLen - 4, Math.floor(bitLen / 4294967296) >>> 0, true);',
-'        const K = new Uint32Array(64); for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;',
-'        const S = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];',
-'        let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;',
-'        for (let off = 0; off < padLen; off += 64) {',
-'            let A = a0, B = b0, C = c0, D = d0;',
-'            for (let i = 0; i < 64; i++) {',
-'                let F = 0, g = 0;',
-'                if (i < 16) { F = (B & C) | (~B & D); g = i; } else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }',
-'                else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; } else { F = C ^ (B | ~D); g = (7 * i) % 16; }',
-'                F = (F + A + K[i] + view.getUint32(off + g * 4, true)) | 0; A = D; D = C; C = B; B = (B + ((F << S[i]) | (F >>> (32 - S[i])))) | 0;',
+'    function f_not(v) { return truthy(v) ? 0 : 1; }',
+'    function f_sqrt(v) { return fmtFloat(Math.sqrt(typeof v === "number" ? v : toNum(v))); }',
+'    function _roundOp(mode, v, n2Raw) {',
+'        const n1 = typeof v === "number" ? v : toNum(v);',
+'        if (!Number.isFinite(n1)) return fmtFloat(n1);',
+'        const n2 = (n2Raw !== undefined && n2Raw !== null && clean(n2Raw) !== "") ? toInt(n2Raw) : 0;',
+'        if (n2 === 0) {',
+'            const r0 = mode === "round" ? (n1 < 0 ? -Math.round(-n1) : Math.round(n1)) : Math[mode](n1);',
+'            return Number.isSafeInteger(r0) ? r0 : String(r0);',
+'        }',
+'        const f = Math.pow(10, -n2), sc = Number((n1 * f).toPrecision(14));',
+'        const r = mode === "round" ? (sc < 0 ? -Math.round(-sc) : Math.round(sc)) : Math[mode](sc);',
+'        if (n2 > 0) { const ri = Math.round(r / f); return Number.isSafeInteger(ri) ? ri : String(ri); }',
+'        return String(Number((r / f).toFixed(Math.min(20, -n2))));',
+'    }',
+'    function f_round(v, n2) { return _roundOp("round", v, n2); }',
+'    function f_floor(v, n2) { return _roundOp("floor", v, n2); }',
+'    function f_ceil(v, n2) { return _roundOp("ceil", v, n2); }',
+'    function f_trunc(v, n2) { return _roundOp("trunc", v, n2); }',
+'    function f_len(t) {',
+'        if (Array.isArray(t)) return t.length;',
+'        if (isDict(t)) return Object.keys(t).length;',
+'        const s = disp(t);',
+'        return hasSurrogate(s) ? Array.from(s).length : s.length;',
+'    }',
+'    function f_min(...args) {',
+'        if (args.length === 2 && typeof args[0] === "number" && typeof args[1] === "number") {',
+'            return args[0] <= args[1] ? args[0] : args[1];',
+'        }',
+'        const items = (args.length === 1 && Array.isArray(args[0])) ? args[0] : args;',
+'        let best = null;',
+'        for (let i = 0; i < items.length; i++) {',
+'            const cur = items[i];',
+'            if (!isNumLit(cur)) continue;',
+'            if (best === null || cmpNumSort(cur, best) < 0) best = cur;',
+'        }',
+'        return best !== null ? best : 0;',
+'    }',
+'    function f_max(...args) {',
+'        if (args.length === 2 && typeof args[0] === "number" && typeof args[1] === "number") {',
+'            return args[0] >= args[1] ? args[0] : args[1];',
+'        }',
+'        const items = (args.length === 1 && Array.isArray(args[0])) ? args[0] : args;',
+'        let best = null;',
+'        for (let i = 0; i < items.length; i++) {',
+'            const cur = items[i];',
+'            if (!isNumLit(cur)) continue;',
+'            if (best === null || cmpNumSort(cur, best) > 0) best = cur;',
+'        }',
+'        return best !== null ? best : 0;',
+'    }',
+'    function f_sum(...args) {',
+'        const items = (args.length === 1 && Array.isArray(args[0])) ? args[0] : args;',
+'        let acc = 0;',
+'        for (let i = 0; i < items.length; i++) {',
+'            const cur = items[i];',
+'            if (typeof cur === "number" && typeof acc === "number" && Number.isSafeInteger(acc + cur)) {',
+'                acc += cur; continue;',
 '            }',
-'            a0 = (a0 + A) | 0; b0 = (b0 + B) | 0; c0 = (c0 + C) | 0; d0 = (d0 + D) | 0;',
+'            if (isNumLit(cur)) acc = numOp(acc, cur, "+");',
 '        }',
-'        const ob = new ArrayBuffer(16), ov = new DataView(ob); ov.setUint32(0, a0, true); ov.setUint32(4, b0, true); ov.setUint32(8, c0, true); ov.setUint32(12, d0, true);',
-'        return Array.from(new Uint8Array(ob)).map(b => b.toString(16).padStart(2, "0")).join("");',
+'        return acc;',
 '    }',
-'    function _sha256(str) {',
-'        if (typeof computeSha256Hex === "function") return computeSha256Hex(str);',
-'        const bytes = new TextEncoder().encode(String(str)), bitLen = bytes.length * 8, padLen = (((bytes.length + 8) >>> 6) + 1) << 6;',
-'        const buf = new Uint8Array(padLen); buf.set(bytes); buf[bytes.length] = 0x80;',
-'        const view = new DataView(buf.buffer); view.setUint32(padLen - 8, Math.floor(bitLen / 4294967296) >>> 0, false); view.setUint32(padLen - 4, bitLen >>> 0, false);',
-'        const K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];',
-'        const H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19], W = new Uint32Array(64), rotr = (n, x) => (x >>> n) | (x << (32 - n));',
-'        for (let off = 0; off < padLen; off += 64) {',
-'            for (let i = 0; i < 16; i++) W[i] = view.getUint32(off + i * 4, false);',
-'            for (let i = 16; i < 64; i++) W[i] = (W[i - 16] + (rotr(7, W[i - 15]) ^ rotr(18, W[i - 15]) ^ (W[i - 15] >>> 3)) + W[i - 7] + (rotr(17, W[i - 2]) ^ rotr(19, W[i - 2]) ^ (W[i - 2] >>> 10))) >>> 0;',
-'            let [a, b, c, d, e, f, g, h] = H;',
-'            for (let i = 0; i < 64; i++) {',
-'                const t1 = (h + (rotr(6, e) ^ rotr(11, e) ^ rotr(25, e)) + ((e & f) ^ (~e & g)) + K[i] + W[i]) >>> 0;',
-'                const t2 = ((rotr(2, a) ^ rotr(13, a) ^ rotr(22, a)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;',
-'                h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;',
-'            }',
-'            H[0]=(H[0]+a)>>>0; H[1]=(H[1]+b)>>>0; H[2]=(H[2]+c)>>>0; H[3]=(H[3]+d)>>>0; H[4]=(H[4]+e)>>>0; H[5]=(H[5]+f)>>>0; H[6]=(H[6]+g)>>>0; H[7]=(H[7]+h)>>>0;',
+'    function f_clamp(v1, v2, v3) {',
+'        if (typeof v1 === "number" && typeof v2 === "number" && typeof v3 === "number") {',
+'            const lo = v2 <= v3 ? v2 : v3, hi = v2 <= v3 ? v3 : v2;',
+'            return v1 < lo ? lo : (v1 > hi ? hi : v1);',
 '        }',
-'        return H.map(x => x.toString(16).padStart(8, "0")).join("");',
+'        const lo = cmpNumSort(v2, v3) <= 0 ? v2 : v3, hi = cmpNumSort(v2, v3) <= 0 ? v3 : v2;',
+'        return cmpNumSort(v1, lo) < 0 ? lo : (cmpNumSort(v1, hi) > 0 ? hi : v1);',
 '    }',
-'    function _betweenPairs(s1, s2, s3) {',
-'        if (!s2 || !s3) return [];',
-'        if (s2 === s3) {',
-'            const pos = []; let p = 0; while (p <= s1.length - s2.length) { const idx = s1.indexOf(s2, p); if (idx === -1) break; pos.push(idx); p = idx + s2.length; }',
-'            const res = []; for (let i = 0; i + 1 < pos.length; i += 2) res.push({ openStart: pos[i], openEnd: pos[i] + s2.length, closeStart: pos[i + 1], closeEnd: pos[i + 1] + s3.length, children: [], parent: null });',
-'            return res;',
-'        }',
-'        const st = [], pairs = []; let i = 0;',
-'        while (i < s1.length) {',
-'            const mo = s1.startsWith(s2, i), mc = s1.startsWith(s3, i);',
-'            if (mo && (!mc || s2.length >= s3.length)) { st.push({ s: i, e: i + s2.length }); i += s2.length; }',
-'            else if (mc) { if (st.length) { const op = st.pop(); pairs.push({ openStart: op.s, openEnd: op.e, closeStart: i, closeEnd: i + s3.length, children: [], parent: null }); } i += s3.length; }',
-'            else i++;',
-'        }',
-'        return pairs;',
+'    function f_find(t, nd) {',
+'        if (Array.isArray(t)) { const i = t.findIndex(e => valEq(e, nd)); return i === -1 ? 0 : (i + 1); }',
+'        const s = disp(t), sub = disp(nd), idx = s.indexOf(sub);',
+'        if (idx === -1) return 0;',
+'        return hasSurrogate(s) ? (Array.from(s.slice(0, idx)).length + 1) : (idx + 1);',
 '    }',
-'    function bigGcd(a, b) { let x = a < 0n ? -a : a, y = b < 0n ? -b : b; while (y !== 0n) { const t = x % y; x = y; y = t; } return x; }',
-'    function bigLcm(a, b) { if (a === 0n || b === 0n) return 0n; const x = a < 0n ? -a : a, y = b < 0n ? -b : b; return (x / bigGcd(x, y)) * y; }',
+'    function f_bs(aRaw, x, opRaw) {',
+'        const a = Array.isArray(aRaw) ? aRaw : [], op = clean(opRaw || ">=");',
+'        let lo = 0, hi = a.length;',
+'        if (op === ">=" || op === "") { while (lo < hi) { const m = (lo + hi) >> 1; if (cmpNumSort(a[m], x) < 0) lo = m + 1; else hi = m; } return lo + 1; }',
+'        if (op === ">") { while (lo < hi) { const m = (lo + hi) >> 1; if (cmpNumSort(a[m], x) <= 0) lo = m + 1; else hi = m; } return lo + 1; }',
+'        if (op === "<=") { while (lo < hi) { const m = (lo + hi) >> 1; if (cmpNumSort(a[m], x) <= 0) lo = m + 1; else hi = m; } return lo; }',
+'        if (op === "<") { while (lo < hi) { const m = (lo + hi) >> 1; if (cmpNumSort(a[m], x) < 0) lo = m + 1; else hi = m; } return lo; }',
+'        return 0;',
+'    }',
+'    function f_ord(v) { const s = disp(v); return s.length ? s.codePointAt(0) : 0; }',
+'    function f_chr(v) { return String.fromCodePoint(toInt(v)); }',
+'    function f_str(v) { return disp(v); }',
+'    function f_num(v) {',
+'        if (typeof v === "number") return Math.trunc(v);',
+'        if (numRank(v) === 3) return fmtFloat(toNum(v));',
+'        const tr = Math.trunc(toNum(v));',
+'        return Number.isSafeInteger(tr) ? tr : String(tr);',
+'    }',
+'    function f_big(v) { return toBig(v).toString() + "n"; }',
+'    function f_if(cond, s1, s2) { return truthy(cond) ? (s1 ?? "") : (s2 ?? ""); }',
 '',
 '    // --- 組み込み関数ディスパッチ (_rt.fn) ---',
 '    function fn(name, args) {',
 '        if (name === "check") return readNextTok(args.length ? disp(args[0]) : null, false).token;',
 '        if (name === "charcheck") return charin(args.length ? args[0] : 1, false);',
 '        if (name === "allcheck") return allin();',
-'        if (name === "abs") {',
-'            const v = args[0];',
-'            if (typeof v === "number") return Math.abs(v);',
-'            const r = numRank(v);',
-'            if (r === 2) { const b = toBig(v); return (b < 0n ? -b : b).toString() + "n"; }',
-'            if (r === 3) return fmtFloat(Math.abs(toNum(v)));',
-'            const res = Math.abs(toNum(v));',
-'            return Number.isSafeInteger(res) ? res : String(res);',
-'        }',
-'        if (name === "not") return truthy(args[0]) ? 0 : 1;',
-'        if (name === "sqrt") return fmtFloat(Math.sqrt(toNum(args[0])));',
-'        if (name === "round" || name === "floor" || name === "ceil" || name === "trunc") {',
-'            const n1 = toNum(args[0]); if (!Number.isFinite(n1)) return fmtFloat(n1);',
-'            const n2 = args.length >= 2 && clean(args[1]) !== "" ? toInt(args[1]) : 0;',
-'            const f = Math.pow(10, -n2), sc = Number((n1 * f).toPrecision(14));',
-'            const r = name === "round" ? (sc < 0 ? -Math.round(-sc) : Math.round(sc)) : Math[name](sc);',
-'            if (n2 >= 0) { const ri = Math.round(r / f); return Number.isSafeInteger(ri) ? ri : String(ri); }',
-'            return String(Number((r / f).toFixed(Math.min(20, -n2))));',
-'        }',
+'        if (name === "abs") return f_abs(args[0]);',
+'        if (name === "not") return f_not(args[0]);',
+'        if (name === "sqrt") return f_sqrt(args[0]);',
+'        if (name === "round" || name === "floor" || name === "ceil" || name === "trunc") return _roundOp(name, args[0], args[1]);',
 '        if (name === "fix") {',
 '            const n2 = Math.max(0, args.length >= 2 ? toInt(args[1]) : 0);',
-'            let s = String(fn("round", [args[0], -n2]));',
+'            let s = String(_roundOp("round", args[0], -n2));',
 '            if (n2 > 0) { if (!s.includes(".")) s += "."; const pts = s.split("."); s = pts[0] + "." + (pts[1] || "").padEnd(n2, "0"); }',
 '            return s;',
 '        }',
-'        if (name === "min" || name === "max" || name === "sum") {',
-'            const items = (args.length === 1 && Array.isArray(args[0])) ? args[0] : args;',
-'            const nums = items.filter(isNumLit);',
-'            if (name === "sum") return nums.reduce((acc, cur) => numOp(acc, cur, "+"), 0);',
-'            if (!nums.length) return 0;',
-'            return nums.reduce((best, cur) => ((name === "min" && cmpNumSort(cur, best) < 0) || (name === "max" && cmpNumSort(cur, best) > 0)) ? cur : best, nums[0]);',
-'        }',
+'        if (name === "min") return f_min(...args);',
+'        if (name === "max") return f_max(...args);',
+'        if (name === "sum") return f_sum(...args);',
+        needGcdLcm ? [
 '        if (name === "gcd" || name === "lcm") {',
 '            const items = (args.length === 1 && Array.isArray(args[0])) ? args[0] : args; if (!items.length) return 0;',
 '            let hasBig = false; const list = items.map(x => { if (numRank(x) === 2) hasBig = true; return toBig(x); });',
@@ -2867,7 +3210,9 @@ includeGameSubsystems
 '            for (let i = 1; i < list.length; i++) acc = name === "gcd" ? bigGcd(acc, list[i]) : bigLcm(acc, list[i]);',
 '            if (hasBig) return acc.toString() + "n";',
 '            const nr = Number(acc); return Number.isSafeInteger(nr) ? nr : acc.toString();',
-'        }',
+'        }'
+        ].join('\n') : '',
+        needBase ? [
 '        if (name === "base") {',
 '            const rf = args.length >= 3 ? toInt(args[1]) : 10, rt = toInt(args[args.length >= 3 ? 2 : 1]);',
 '            let s = clean(disp(args[0])).toUpperCase(), neg = false;',
@@ -2877,12 +3222,9 @@ includeGameSubsystems
 '            if (v === 0n) return "0";',
 '            let o = ""; while (v > 0n) { o = digs[Number(v % BigInt(rt))] + o; v /= BigInt(rt); }',
 '            return neg ? ("-" + o) : o;',
-'        }',
-'        if (name === "clamp") {',
-'            const v1 = args[0], v2 = args[1], v3 = args[2];',
-'            const lo = cmpNumSort(v2, v3) <= 0 ? v2 : v3, hi = cmpNumSort(v2, v3) <= 0 ? v3 : v2;',
-'            return cmpNumSort(v1, lo) < 0 ? lo : (cmpNumSort(v1, hi) > 0 ? hi : v1);',
-'        }',
+'        }'
+        ].join('\n') : '',
+'        if (name === "clamp") return f_clamp(args[0], args[1], args[2]);',
 '        if (name === "dist") {',
 '            const x1 = toNum(args[0]), y1 = toNum(args[1]), x2 = args.length >= 3 ? toNum(args[2]) : 0, y2 = args.length >= 4 ? toNum(args[3]) : 0;',
 '            return String(Number(Math.hypot(x2 - x1, y2 - y1).toPrecision(15)));',
@@ -2914,9 +3256,10 @@ includeGameSubsystems
 '            if (ib) return r.toString() + "n";',
 '            const nr = Number(r); return Number.isSafeInteger(nr) ? nr : r.toString();',
 '        }',
-'        if (name === "rand" || name === "hrand") {',
-'            const isH = name === "hrand", r = isH ? _hrand01(args.length ? disp(args[0]) : "") : nextRand();',
-'            const rest = isH ? args.slice(1) : args;',
+'        if (name === "rand"' + (needHrand ? ' || name === "hrand"' : '') + ') {',
+        needHrand
+            ? '            const isH = name === "hrand", r = isH ? _hrand01(args.length ? disp(args[0]) : "") : nextRand();\n            const rest = isH ? args.slice(1) : args;'
+            : '            const r = nextRand(), rest = args;',
 '            if (!rest.length) return r < 0.5 ? 0 : 1;',
 '            if (rest.length === 1) {',
 '                if (Array.isArray(rest[0])) return rest[0].length ? rest[0][Math.floor(r * rest[0].length)] : "";',
@@ -2925,48 +3268,57 @@ includeGameSubsystems
 '            const n1 = toInt(rest[0]), n2 = toInt(rest[1]), lo = Math.min(n1, n2), hi = Math.max(n1, n2);',
 '            return Math.floor(r * (hi - lo + 1)) + lo;',
 '        }',
-'        if (name === "rand." || name === "hrand.") {',
-'            const isH = name === "hrand.", r = isH ? _hrand01(args.length ? disp(args[0]) : "") : nextRand();',
-'            const rest = isH ? args.slice(1) : args;',
+'        if (name === "rand."' + (needHrand ? ' || name === "hrand."' : '') + ') {',
+        needHrand
+            ? '            const isH = name === "hrand.", r = isH ? _hrand01(args.length ? disp(args[0]) : "") : nextRand();\n            const rest = isH ? args.slice(1) : args;'
+            : '            const r = nextRand(), rest = args;',
 '            if (!rest.length) return fmtFloat(r);',
 '            if (rest.length === 1) return fmtFloat(r * toNum(rest[0]));',
 '            const n1 = toNum(rest[0]), n2 = toNum(rest[1]); return fmtFloat(n1 + r * (n2 - n1));',
 '        }',
-'        if (name === "hash") return _hash64(args.length ? disp(args[0]) : "").toString();',
-'        if (name === "md5") return _md5(args.length ? disp(args[0]) : "");',
-'        if (name === "sha256") return _sha256(args.length ? disp(args[0]) : "");',
-'        if (name === "big") return toBig(args[0]).toString() + "n";',
-'        if (name === "num") {',
-'            const v = args[0];',
-'            if (typeof v === "number") return Math.trunc(v);',
-'            if (numRank(v) === 3) return fmtFloat(toNum(v));',
-'            const tr = Math.trunc(toNum(v));',
-'            return Number.isSafeInteger(tr) ? tr : String(tr);',
-'        }',
-'        if (name === "str") return disp(args[0]);',
-'        if (name === "chr") return String.fromCodePoint(toInt(args[0]));',
-'        if (name === "ord") { const s = disp(args[0]); return s.length ? s.codePointAt(0) : 0; }',
+        needHash64 ? '        if (name === "hash") return _hash64(args.length ? disp(args[0]) : "").toString();' : '',
+        needMd5 ? '        if (name === "md5") return _md5(args.length ? disp(args[0]) : "");' : '',
+        needSha256 ? '        if (name === "sha256") return _sha256(args.length ? disp(args[0]) : "");' : '',
+'        if (name === "big") return f_big(args[0]);',
+'        if (name === "num") return f_num(args[0]);',
+'        if (name === "str") return f_str(args[0]);',
+'        if (name === "chr") return f_chr(args[0]);',
+'        if (name === "ord") return f_ord(args[0]);',
 '        if (name === "uni") {',
-'            const s = disp(args[0]), ch = Array.from(s);',
-'            if (ch.length === 1) return ch[0].codePointAt(0);',
+'            const s = disp(args[0]), ch = hasSurrogate(s) ? Array.from(s) : s;',
+'            if (ch.length === 1) return s.codePointAt(0);',
 '            if (isIntStr(s)) return String.fromCodePoint(toInt(s));',
-'            return ch.map(c => c.codePointAt(0));',
+'            return (Array.isArray(ch) ? ch : s.split("")).map(c => c.codePointAt(0));',
 '        }',
-'        if (name === "len") { const t = args[0]; return Array.isArray(t) ? t.length : (isDict(t) ? Object.keys(t).length : Array.from(disp(t)).length); }',
-'        if (name === "rev") { const t = args[0]; return Array.isArray(t) ? t.slice().reverse() : Array.from(disp(t)).reverse().join(""); }',
-'        if (name === "sort") { const t = args[0]; return Array.isArray(t) ? t.slice().sort(cmpNumSort) : Array.from(disp(t)).sort().join(""); }',
-'        if (name === "dsort") { const t = args[0]; return Array.isArray(t) ? t.slice().sort(cmpDictSort) : Array.from(disp(t)).sort().join(""); }',
-'        if (name === "find") {',
-'            const t = args[0], nd = args[1];',
-'            if (Array.isArray(t)) { const i = t.findIndex(e => valEq(e, nd)); return i === -1 ? 0 : (i + 1); }',
-'            const s = disp(t), sub = disp(nd), idx = s.indexOf(sub);',
-'            return idx === -1 ? 0 : (Array.from(s.slice(0, idx)).length + 1);',
+'        if (name === "len") return f_len(args[0]);',
+'        if (name === "rev") {',
+'            const t = args[0];',
+'            if (Array.isArray(t)) return t.slice().reverse();',
+'            const s = disp(t);',
+'            return (hasSurrogate(s) ? Array.from(s) : s.split("")).reverse().join("");',
 '        }',
+'        if (name === "sort") {',
+'            const t = args[0];',
+'            if (Array.isArray(t)) return t.slice().sort(cmpNumSort);',
+'            const s = disp(t);',
+'            return (hasSurrogate(s) ? Array.from(s) : s.split("")).sort().join("");',
+'        }',
+'        if (name === "dsort") {',
+'            const t = args[0];',
+'            if (Array.isArray(t)) return t.slice().sort(cmpDictSort);',
+'            const s = disp(t);',
+'            return (hasSurrogate(s) ? Array.from(s) : s.split("")).sort().join("");',
+'        }',
+'        if (name === "find") return f_find(args[0], args[1]);',
 '        if (name === "count") {',
 '            const t = args[0];',
 '            if (args.length === 1) {',
-'                const fq = {}, list = Array.isArray(t) ? t.map(disp) : (isDict(t) ? Object.values(t).map(disp) : Array.from(disp(t)));',
-'                for (const k of list) fq[k] = (Number(fq[k] || 0) + 1);',
+'                const fq = {};',
+'                if (Array.isArray(t)) { for (let i = 0; i < t.length; i++) { const k = disp(t[i]); fq[k] = (Number(fq[k] || 0) + 1); } return fq; }',
+'                if (isDict(t)) { const vals = Object.values(t); for (let i = 0; i < vals.length; i++) { const k = disp(vals[i]); fq[k] = (Number(fq[k] || 0) + 1); } return fq; }',
+'                const s = disp(t);',
+'                if (!hasSurrogate(s)) { for (let i = 0; i < s.length; i++) { const k = s[i]; fq[k] = (Number(fq[k] || 0) + 1); } return fq; }',
+'                for (const k of Array.from(s)) fq[k] = (Number(fq[k] || 0) + 1);',
 '                return fq;',
 '            }',
 '            const nd = args[1];',
@@ -2990,13 +3342,16 @@ includeGameSubsystems
 '        if (name === "upper") return disp(args[0]).toUpperCase();',
 '        if (name === "lower") return disp(args[0]).toLowerCase();',
 '        if (name === "regex") { const m = disp(args[0]).match(new RegExp(disp(args[1]))); return m ? m[0] : ""; }',
-'        if (name === "if") return truthy(args[0]) ? (args[1] ?? "") : (args[2] ?? "");',
+'        if (name === "if") return f_if(args[0], args[1], args[2]);',
+        needSqueeze ? [
 '        if (name === "squeeze") {',
 '            const s1 = disp(args[0]); if (args.length < 2) return s1;',
 '            if (args.length === 2) { const s3 = disp(args[1]); return s1.replace(/[ \\t\\u3000\\r\\n]+/g, s3); }',
 '            const s2 = disp(args[1]), s3 = disp(args[2]); if (!s2) return s1;',
 '            let out = "", i = 0; while (i < s1.length) { if (s1.startsWith(s2, i)) { out += s3; while (s1.startsWith(s2, i)) i += s2.length; } else out += s1[i++]; } return out;',
-'        }',
+'        }'
+        ].join('\n') : '',
+        needBetween ? [
 '        if (name === "between_get") {',
 '            if (args.length < 3) return ""; const s1 = disp(args[0]), s2 = disp(args[1]), s3 = disp(args[2]), n = args.length >= 4 && clean(args[3]) !== "" ? toInt(args[3]) : 1;',
 '            const pairs = _betweenPairs(s1, s2, s3); if (!pairs.length || n === 0) return "";',
@@ -3019,16 +3374,20 @@ includeGameSubsystems
 '            const compIn = (nd) => { nd.innerD = nd.children.length ? Math.max(...nd.children.map(compIn)) + 1 : 1; return nd.innerD; };',
 '            for (const p of pairs) if (!p.parent) compIn(p);',
 '            const td = Math.abs(n); return pairs.filter(p => (n > 0 ? p.innerD : p.outerD) === td).map(p => s1.slice(p.openEnd, p.closeStart));',
-'        }',
+'        }'
+        ].join('\n') : '',
+        needUnescape ? [
 '        if (name === "unescape") {',
 '            let r = disp(args[0]), tp = args.length >= 2 ? clean(disp(args[1])).toLowerCase() : "all";',
 '            if (tp === "all" || tp === "unicode") { r = r.replace(/\\\\u\\{([0-9a-fA-F]+)\\}/g, (_, h) => String.fromCodePoint(parseInt(h, 16))).replace(/\\\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16))); }',
 '            if (tp === "all" || tp === "html") { const m = { amp:"&", lt:"<", gt:">", quot:"\\"", apos:"\'", nbsp:" ", omega:"ω" }; r = r.replace(/&(#?[a-zA-Z0-9]+);/g, (f, e) => e.startsWith("#x") || e.startsWith("#X") ? String.fromCodePoint(parseInt(e.slice(2), 16)) : (e.startsWith("#") ? String.fromCodePoint(parseInt(e.slice(1), 10)) : (m[e] || f))); }',
 '            if (tp === "all" || tp === "url") { r = r.replace(/(?:%[0-9a-fA-F]{2})+/g, (s) => { try { return decodeURIComponent(s); } catch (e) { return s; } }); }',
 '            return r;',
-'        }',
-'        if (name === "base64") { const s = disp(args[0]); try { return typeof Buffer !== "undefined" ? Buffer.from(s, "utf8").toString("base64") : btoa(unescape(encodeURIComponent(s))); } catch (e) { return ""; } }',
-'        if (name === "unbase64") { const s = disp(args[0]); try { return typeof Buffer !== "undefined" ? Buffer.from(s, "base64").toString("utf8") : decodeURIComponent(escape(atob(s))); } catch (e) { return ""; } }',
+'        }'
+        ].join('\n') : '',
+        needBase64 ? '        if (name === "base64") { const s = disp(args[0]); try { return typeof Buffer !== "undefined" ? Buffer.from(s, "utf8").toString("base64") : btoa(unescape(encodeURIComponent(s))); } catch (e) { return ""; } }' : '',
+        needUnbase64 ? '        if (name === "unbase64") { const s = disp(args[0]); try { return typeof Buffer !== "undefined" ? Buffer.from(s, "base64").toString("utf8") : decodeURIComponent(escape(atob(s))); } catch (e) { return ""; } }' : '',
+        needAt ? [
 '        if (name === "at") {',
 '            if (args.length < 2) return ""; let cur = args[0];',
 '            for (let i = 1; i < args.length; i++) {',
@@ -3038,7 +3397,8 @@ includeGameSubsystems
 '                else return "";',
 '            }',
 '            return toVarStr(cur);',
-'        }',
+'        }'
+        ].join('\n') : '',
 '        if (name === "join") {',
 '            if (!Array.isArray(args[0])) return disp(args[0]);',
 '            return args.length === 1 ? fmtArr(args[0]) : args[0].map(disp).join(disp(args[1]));',
@@ -3049,16 +3409,11 @@ includeGameSubsystems
 '            return mk(0);',
 '        }',
 '        if (name === "flat") { const out = [], rec = (a) => { for (const x of a) Array.isArray(x) ? rec(x) : out.push(x); }; rec(Array.isArray(args[0]) ? args[0] : [args[0]]); return out; }',
-'        if (name === "uniq") { const a = Array.isArray(args[0]) ? args[0] : [args[0]], u = []; for (const x of a) if (!u.some(e => valEq(e, x))) u.push(x); return u; }',
-'        if (name === "bs") {',
-'            const a = Array.isArray(args[0]) ? args[0] : [], x = args[1], op = clean(args[2] || ">=");',
-'            let lo = 0, hi = a.length;',
-'            if (op === ">=" || op === "") { while (lo < hi) { const m = (lo + hi) >> 1; if (cmpNumSort(a[m], x) < 0) lo = m + 1; else hi = m; } return lo + 1; }',
-'            if (op === ">") { while (lo < hi) { const m = (lo + hi) >> 1; if (cmpNumSort(a[m], x) <= 0) lo = m + 1; else hi = m; } return lo + 1; }',
-'            if (op === "<=") { while (lo < hi) { const m = (lo + hi) >> 1; if (cmpNumSort(a[m], x) <= 0) lo = m + 1; else hi = m; } return lo; }',
-'            if (op === "<") { while (lo < hi) { const m = (lo + hi) >> 1; if (cmpNumSort(a[m], x) < 0) lo = m + 1; else hi = m; } return lo; }',
-'            return 0;',
+'        if (name === "uniq") {',
+'            const a = Array.isArray(args[0]) ? args[0] : [args[0]];',
+'            return _uniqArr(a);',
 '        }',
+'        if (name === "bs") return f_bs(args[0], args[1], args[2]);',
 '        if (name === "has") return Object.prototype.hasOwnProperty.call(toDict(args[0]), disp(args[1])) ? 1 : 0;',
         includeGameSubsystems
             ? '        if (name === "keys") {\n            if (!args.length) { const a = []; _keyState.current.forEach(k => { if (!_MOUSE_KEYS.has(k) || _gameMode) a.push(k); }); return a; }\n            return Object.keys(toDict(args[0]));\n        }'
@@ -3089,7 +3444,7 @@ includeGameSubsystems
 '',
 '    return {',
 '        truthy, toInt, forCount, disp, toVarStr, toDict, toArray, parseJsonOrEmpty,',
-'        arrClone, arrSlice, arrGet, arrPush, arrConcat, arrSetOp,',
+'        a1, arrClone, arrSlice, arrGet, arrPush, arrConcat, arrSetOp,',
 '        dictGet, dictSetOp, dictMerge, numOp, relOp, relChain, eqOp, strSlice,',
 '        inVar, inArrays, charin, allin, resetin, filein, out, flushOutput,',
 '        cmdSortStr, cmdSortArrays, cmdPush, cmdReplaceArrAt, cmdReplaceArrRange,',
@@ -3097,6 +3452,9 @@ includeGameSubsystems
         includeGameSubsystems
             ? '        game, isGameMode, getSysVar, wait, frame, stop, fetchCmd,\n        g_size, g_smooth, g_clear, g_line, g_poly, g_rect, g_circle, g_image, g_text, a_play, a_stop,'
             : '',
+'        f_abs, f_not, f_sqrt, f_round, f_floor, f_ceil, f_trunc,',
+'        f_min, f_max, f_sum, f_len, f_clamp, f_find, f_bs,',
+'        f_ord, f_chr, f_str, f_num, f_big, f_if,',
 '        watch, prev, changed, after, cancel, tick, seed, save, load, exit, fn,',
 '        _EXIT_SIGNAL',
 '    };',
@@ -3129,6 +3487,7 @@ function transpileCasicToJs(includeRuntime) {
         inFunction: false,
         isAsyncMode: false,
         needsGameRuntime: false,
+        usedBuiltins: new Set(),
         paramSet: null,
         localVars: new Set(),
         localArrays: new Set(),
@@ -3182,7 +3541,7 @@ function transpileCasicToJs(includeRuntime) {
             });
         }
         const initIn = inputEl ? String(inputEl.value).split('\r\n').join('\n') : '';
-        sections.push(buildStandaloneRuntimeJsCode(initIn, importedTextsMap, ctx.needsGameRuntime));
+        sections.push(buildStandaloneRuntimeJsCode(initIn, importedTextsMap, ctx.needsGameRuntime, ctx.usedBuiltins));
     }
 
     const modeComment = ctx.isAsyncMode ? 'Async Mode' : 'Sync Mode';

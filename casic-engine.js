@@ -5,7 +5,7 @@
 function getMainCodeLinesArray() {
     const codeEl = document.getElementById('code');
     if (!codeEl) return [];
-    return String(codeEl.value).split('\r\n').join('\n').split('\n');
+    return stripZeroWidthChars(codeEl.value).split('\r\n').join('\n').split('\n');
 }
 
 function handleActionTransition(action, lineIdx, lineNum, lineOutput, errors, labelMap, cfStructure, totalLines) {
@@ -298,7 +298,7 @@ function executeStatementSync(stmtRaw, lineNum) {
             const spec = parseForSpecAndEvaluateCount(paren.inside, lineNum);
             let totalOut = flushFunctionOutput('');
             for (let iter = 1; iter <= spec.count; iter++) {
-                if (spec.varName) setVar(spec.varName, String(iter));
+                if (spec.varName) setVar(spec.varName, iter);
                 const subRes = executeInlineStatementsSync(paren.after, lineNum);
                 totalOut += subRes.output;
                 if (subRes.error) return { output: totalOut, error: subRes.error, action: subRes.action };
@@ -353,7 +353,7 @@ function executeStatementSync(stmtRaw, lineNum) {
                 const paren = extractParenHead(restTrimmed);
                 const exprStr = paren ? paren.inside : restTrimmed;
                 if (exprStr !== '') {
-                    count = Math.max(1, Math.round(parseCasicNumber(evaluateExpression(exprStr)).num));
+                    count = Math.max(1, Math.round(toCasicNum(evaluateExpression(exprStr))));
                 }
             }
             return { output: flushFunctionOutput(''), error: null, action: { type: cmdLower, count: count } };
@@ -471,7 +471,7 @@ function executeLineWithControlFlowSync(lineIdx, lines, startLineOffset, labelMa
                 return { output: lineOutput, errors: errors, nextLineIdx: info.block.endLine + 1, nextEvalBranch: false, halted: false, stopped: false };
             }
             state.forStates[lineIdx] = { current: 1, max: spec.count, varName: spec.varName };
-            if (spec.varName) setVar(spec.varName, "1");
+            if (spec.varName) setVar(spec.varName, 1);
             return { output: lineOutput, errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
         }
 
@@ -492,7 +492,7 @@ function executeLineWithControlFlowSync(lineIdx, lines, startLineOffset, labelMa
                 const fState = state.forStates[blk.startLine];
                 if (fState && fState.current < fState.max) {
                     fState.current += 1;
-                    if (fState.varName) setVar(fState.varName, String(fState.current));
+                    if (fState.varName) setVar(fState.varName, fState.current);
                     return { output: '', errors: errors, nextLineIdx: blk.startLine + 1, nextEvalBranch: false, halted: false, stopped: false };
                 } else {
                     delete state.forStates[blk.startLine];
@@ -535,7 +535,7 @@ function invokeUserDefinedFunction(funcDef, argResults) {
     for (let i = 0; i < funcDef.params.length; i++) {
         const pKey = funcDef.params[i];
         const argVal = (i < argResults.length) ? argResults[i].value : "";
-        frame.locals[pKey] = Array.isArray(argVal) ? formatArrayAsCasicString(argVal) : String(argVal);
+        frame.locals[pKey] = toVarStorage(argVal);
     }
 
     const savedForStates = state.forStates;
@@ -615,7 +615,7 @@ async function invokeUserDefinedFunctionAsync(funcDef, argResults) {
     for (let i = 0; i < funcDef.params.length; i++) {
         const pKey = funcDef.params[i];
         const argVal = (i < argResults.length) ? argResults[i].value : "";
-        frame.locals[pKey] = Array.isArray(argVal) ? formatArrayAsCasicString(argVal) : String(argVal);
+        frame.locals[pKey] = toVarStorage(argVal);
     }
 
     const savedForStates = state.forStates;
@@ -752,7 +752,7 @@ async function preResolveUserFunctionsInTextAsync(rawText) {
         const funcDef = state.functions[match.funcNameLower];
         const retVal = await invokeUserDefinedFunctionAsync(funcDef, argResults);
         const tempVarName = '__async_fn_' + (asyncTempVarCounter++);
-        state.asyncTempVars[tempVarName] = Array.isArray(retVal) ? formatArrayAsCasicString(retVal) : String(retVal);
+        state.asyncTempVars[tempVarName] = toVarStorage(retVal);
         tempKeys.push(tempVarName);
 
         current = current.slice(0, match.start) + tempVarName + current.slice(match.end);
@@ -899,7 +899,7 @@ async function executeStatementAsync(stmtRaw, lineNum) {
             let n = 1;
             if (restTrimmed !== '') {
                 const val = evaluateExpression(restTrimmed);
-                n = Math.trunc(parseCasicNumber(val).num);
+                n = Math.trunc(toCasicNum(val));
             }
             if (n < 1) n = 1;
             state.pc = Math.min(Math.max(0, n - 1), Math.max(0, lines.length - 1));
@@ -938,7 +938,7 @@ async function executeStatementAsync(stmtRaw, lineNum) {
             let ms = 1000;
             if (restTrimmed !== '') {
                 const val = evaluateExpression(restTrimmed);
-                ms = Math.max(0, Math.trunc(parseCasicNumber(val).num));
+                ms = Math.max(0, Math.trunc(toCasicNum(val)));
             }
             if (!state.isStepMode) {
                 if (typeof renderMainOutputBox === 'function') renderMainOutputBox();
@@ -1038,7 +1038,7 @@ async function executeStatementAsync(stmtRaw, lineNum) {
             const spec = parseForSpecAndEvaluateCount(paren.inside, lineNum);
             let totalOut = flushFunctionOutput('');
             for (let iter = 1; iter <= spec.count; iter++) {
-                if (spec.varName) setVar(spec.varName, String(iter));
+                if (spec.varName) setVar(spec.varName, iter);
                 
                 if (iter % 50 === 0) {
                     checkAbort();
@@ -1117,8 +1117,7 @@ async function executeStatementAsync(stmtRaw, lineNum) {
                 const paren = extractParenHead(restTrimmed);
                 const exprStr = paren ? paren.inside : restTrimmed;
                 if (exprStr !== '') {
-                    const parsed = parseCasicNumber(evaluateExpression(exprStr));
-                    count = Math.max(1, Math.round(parsed.num));
+                    count = Math.max(1, Math.round(toCasicNum(evaluateExpression(exprStr))));
                 }
             }
             return { output: flushFunctionOutput(''), error: null, action: { type: cmdLower, count: count } };
@@ -1388,7 +1387,7 @@ async function executeLineWithControlFlowAsync(lineIdx, lines, startLineOffset, 
                 varName: spec.varName
             };
             if (spec.varName) {
-                setVar(spec.varName, "1");
+                setVar(spec.varName, 1);
             }
             return {
                 output: lineOutput,
@@ -1444,7 +1443,7 @@ async function executeLineWithControlFlowAsync(lineIdx, lines, startLineOffset, 
                 if (fState && fState.current < fState.max) {
                     fState.current += 1;
                     if (fState.varName) {
-                        setVar(fState.varName, String(fState.current));
+                        setVar(fState.varName, fState.current);
                     }
                     return {
                         output: '',
@@ -1580,7 +1579,7 @@ async function executeCmdlineGoto(restTrimmed) {
     let n = 1;
     if (restTrimmed !== '') {
         const val = evaluateExpression(restTrimmed);
-        n = Math.trunc(parseCasicNumber(val).num);
+        n = Math.trunc(toCasicNum(val));
     }
     if (n < 1) n = 1;
     state.pc = Math.min(Math.max(0, n - 1), Math.max(0, lines.length - 1));
@@ -1595,7 +1594,7 @@ async function executeCmdlineStepAsync(restTrimmed) {
     let n = 1;
     if (restTrimmed !== '') {
         const val = evaluateExpression(restTrimmed);
-        n = Math.max(0, Math.trunc(parseCasicNumber(val).num));
+        n = Math.max(0, Math.trunc(toCasicNum(val)));
     }
     if (n === 0) return { output: '', error: null, action: null };
     if (state.pc < 0 || state.pc >= lines.length) {
@@ -1645,13 +1644,13 @@ async function executeCmdlineRunAsync(restTrimmed) {
         if (restTrimmed.indexOf(':') !== -1) {
             const parts = restTrimmed.split(':');
             if (cleanText(parts[0]) !== '') {
-                n1 = Math.trunc(parseCasicNumber(evaluateExpression(parts[0])).num);
+                n1 = Math.trunc(toCasicNum(evaluateExpression(parts[0])));
             }
             if (cleanText(parts[1]) !== '') {
-                n2 = Math.trunc(parseCasicNumber(evaluateExpression(parts[1])).num);
+                n2 = Math.trunc(toCasicNum(evaluateExpression(parts[1])));
             }
         } else {
-            n1 = Math.trunc(parseCasicNumber(evaluateExpression(restTrimmed)).num);
+            n1 = Math.trunc(toCasicNum(evaluateExpression(restTrimmed)));
             n2 = n1;
         }
     }
@@ -1676,7 +1675,7 @@ async function executeCmdlineRunAsync(restTrimmed) {
 }
 
 async function executeCasicCodeAsync(rawCode, startLineOffset = 1, isSubOrCmd = false) {
-    const normalized = String(rawCode).split('\r\n').join('\n');
+    const normalized = stripZeroWidthChars(rawCode).split('\r\n').join('\n');
     const lines = normalized.split('\n');
 
     if (!isSubOrCmd) {
