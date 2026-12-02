@@ -172,6 +172,19 @@ function executeStatementSync(stmtRaw, lineNum) {
         const varAssignRes = tryExecuteVariableAssignment(trimmed);
         if (varAssignRes && varAssignRes.executed) return { output: flushFunctionOutput(''), error: null, action: null };
 
+        let identEnd = 0;
+        if (isVarStartChar(trimmed[0])) {
+            identEnd = 1;
+            while (identEnd < trimmed.length && isIdentPartChar(trimmed[identEnd])) identEnd++;
+        }
+        const firstWordKey = identEnd > 0 ? toCasicKey(trimmed.slice(0, identEnd)) : '';
+        const restAfterIdent = identEnd > 0 ? cleanText(trimmed.slice(identEnd)) : '';
+
+        if (firstWordKey !== '' && restAfterIdent.startsWith('(') && !COMMAND_KEYWORDS.has(firstWordKey) && Object.prototype.hasOwnProperty.call(state.functions, firstWordKey)) {
+            evaluateExpression(trimmed);
+            return { output: flushFunctionOutput(''), error: null, action: null };
+        }
+
         const cmdLen = readCommandWordLength(trimmed);
         if (cmdLen === 0) return { output: flushFunctionOutput(''), error: '[Line ' + lineNum + '] 解釈できない命令です: ' + trimmed, action: null };
 
@@ -699,19 +712,19 @@ function findFirstUserFuncCallSpan(str) {
                 let end = i + 1;
                 while (end < len && isIdentPartChar(str[end])) end++;
                 const word = str.slice(i, end);
-                const lower = word.toLowerCase();
+                const key = toCasicKey(word);
 
                 let look = end;
                 while (look < len && isSpaceChar(str[look])) look++;
 
-                if (str[look] === '(' && Object.prototype.hasOwnProperty.call(state.functions, lower)) {
+                if (str[look] === '(' && !COMMAND_KEYWORDS.has(key) && Object.prototype.hasOwnProperty.call(state.functions, key)) {
                     const paren = extractParenHead(str.slice(look));
                     if (paren) {
                         const closeIdx = str.length - paren.after.length;
                         return {
                             start: i,
                             end: closeIdx,
-                            funcNameLower: lower,
+                            funcNameLower: key,
                             insideArgs: paren.inside
                         };
                     }
@@ -802,10 +815,15 @@ async function executeStatementAsync(stmtRaw, lineNum) {
     try {
         const preCmdLen = readCommandWordLength(rawTrimmed);
         const preCmdLower = preCmdLen > 0 ? normalizeCommandName(rawTrimmed.slice(0, preCmdLen).toLowerCase()) : '';
-        if (preCmdLower !== 'fun' && preCmdLower !== 'after' && preCmdLower !== 'if' && preCmdLower !== 'for' && preCmdLower !== 'while') {
+        if (preCmdLower !== 'fun' && preCmdLower !== 'after' && preCmdLower !== 'if' && preCmdLower !== 'elseif' && preCmdLower !== 'else' && preCmdLower !== 'for' && preCmdLower !== 'while') {
             resolvedInfo = await preResolveUserFunctionsInTextAsync(rawTrimmed);
         }
-        const trimmed = resolvedInfo.text;
+        const trimmed = cleanText(resolvedInfo.text);
+
+        // 単独のユーザー定義関数呼び出し文 (例: main(), a(), b()) が preResolveUserFunctionsInTextAsync で実行・解決済みの場合は返り値を破棄して正常終了
+        if (/^__async_fn_\d+$/.test(trimmed)) {
+            return { output: flushFunctionOutput(''), error: null, action: null };
+        }
 
         const dictAssignRes = tryExecuteDictBraceAssignment(trimmed, lineNum);
         if (dictAssignRes && dictAssignRes.executed) {
@@ -819,6 +837,27 @@ async function executeStatementAsync(stmtRaw, lineNum) {
 
         const varAssignRes = tryExecuteVariableAssignment(trimmed);
         if (varAssignRes && varAssignRes.executed) {
+            return { output: flushFunctionOutput(''), error: null, action: null };
+        }
+
+        let identEnd = 0;
+        if (isVarStartChar(trimmed[0])) {
+            identEnd = 1;
+            while (identEnd < trimmed.length && isIdentPartChar(trimmed[identEnd])) identEnd++;
+        }
+        const firstWordKey = identEnd > 0 ? toCasicKey(trimmed.slice(0, identEnd)) : '';
+        const restAfterIdent = identEnd > 0 ? cleanText(trimmed.slice(identEnd)) : '';
+
+        // game モード無効時や日本語・ギリシャ文字・_始まりの関数名による単独呼び出し対応
+        if (firstWordKey !== '' && restAfterIdent.startsWith('(') && !COMMAND_KEYWORDS.has(firstWordKey) && Object.prototype.hasOwnProperty.call(state.functions, firstWordKey)) {
+            const paren = extractParenHead(restAfterIdent);
+            if (paren && paren.after === '') {
+                const rawArgs = paren.inside !== '' ? splitTopLevelComma(paren.inside) : [];
+                const argResults = rawArgs.map(function(a) { return { value: evaluateExpression(a) }; });
+                await invokeUserDefinedFunctionAsync(state.functions[firstWordKey], argResults);
+            } else {
+                evaluateExpression(trimmed);
+            }
             return { output: flushFunctionOutput(''), error: null, action: null };
         }
 
@@ -1035,7 +1074,13 @@ async function executeStatementAsync(stmtRaw, lineNum) {
             const paren = extractParenHead(restTrimmed);
             if (!paren) return { output: '', error: '[Line ' + lineNum + '] for命令の括弧が正しくありません', action: null };
             if (paren.after === '') return { output: '', error: null, action: null };
-            const spec = parseForSpecAndEvaluateCount(paren.inside, lineNum);
+            const countResolved = await preResolveUserFunctionsInTextAsync(paren.inside);
+            let spec = null;
+            try {
+                spec = parseForSpecAndEvaluateCount(countResolved.text, lineNum);
+            } finally {
+                cleanupAsyncTempKeys(countResolved.tempKeys);
+            }
             let totalOut = flushFunctionOutput('');
             for (let iter = 1; iter <= spec.count; iter++) {
                 if (spec.varName) setVar(spec.varName, iter);
@@ -1264,7 +1309,13 @@ async function executeLineWithControlFlowAsync(lineIdx, lines, startLineOffset, 
 
         if (info.kind === 'after_multi') {
             state.totalSteps++;
-            const spec = parseAfterSpecAndEvaluate(info.condExpr);
+            const specResolved = await preResolveUserFunctionsInTextAsync(info.condExpr);
+            let spec = null;
+            try {
+                spec = parseAfterSpecAndEvaluate(specResolved.text);
+            } finally {
+                cleanupAsyncTempKeys(specResolved.tempKeys);
+            }
             const bodyLines = lines.slice(lineIdx + 1, info.block.endLine);
             state.afterTasks.push({
                 remainingTicks: spec.ticks,
@@ -1368,7 +1419,13 @@ async function executeLineWithControlFlowAsync(lineIdx, lines, startLineOffset, 
 
         if (info.kind === 'for_multi') {
             state.totalSteps++;
-            const spec = parseForSpecAndEvaluateCount(info.condExpr, lineNum);
+            const countResolved = await preResolveUserFunctionsInTextAsync(info.condExpr);
+            let spec = null;
+            try {
+                spec = parseForSpecAndEvaluateCount(countResolved.text, lineNum);
+            } finally {
+                cleanupAsyncTempKeys(countResolved.tempKeys);
+            }
             lineOutput += flushFunctionOutput('');
             if (spec.count <= 0) {
                 delete state.forStates[lineIdx];

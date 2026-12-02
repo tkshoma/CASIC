@@ -256,7 +256,7 @@ function extractParenHead(str) {
 }
 
 // ==========================================
-// 3. 式のトークナイザ & 再帰下降パーサ（処理順 1〜14）
+// 3. 式のトークナイザ & 再帰下降パーサ（処理順 1〜15）
 // ==========================================
 
 function tokenizeExpression(exprStr) {
@@ -504,7 +504,7 @@ function tokenizeExpression(exprStr) {
                 end++;
             }
             let word = exprStr.slice(i, end);
-            let lower = word.toLowerCase();
+            let lower = toCasicKey(word);
 
             if (word === '_') {
                 throw new Error('"_" 単体を変数名として使用することはできません');
@@ -553,7 +553,6 @@ function evalIndexToInt(nodeResult, defaultVal) {
     return Math.trunc(toCasicNum(v));
 }
 
-// ASCII / 非サロゲート文字列の高速パス付き文字列スライス（Array.from 回避）
 function applyStringBraceSlice(targetStr, startRes, endRes, hasColon) {
     const s = toDisplayString(targetStr);
     const sLen = s.length;
@@ -613,7 +612,6 @@ function applyArrayBracketAccess(arr, specs) {
         if (sIdx > eIdx || sIdx > len || eIdx < 1) return [];
         return cloneArrayDeep(arr.slice(sIdx - 1, eIdx));
     }
-    // 1次元配列アクセスの高速パス
     if (specs.indices.length === 1) {
         const idx = evalIndexToInt(specs.indices[0], 1);
         if (idx < 1 || idx > arr.length) return "";
@@ -690,6 +688,7 @@ function parseAndEvaluateTokens(tokens) {
         return false;
     }
 
+    // 処理順15: ||, or
     function parseLogicalOr() {
         let left = parseLogicalXor();
         while (matchOp('||')) {
@@ -700,6 +699,7 @@ function parseAndEvaluateTokens(tokens) {
         return left;
     }
 
+    // 処理順14: ^^, xor
     function parseLogicalXor() {
         let left = parseLogicalAnd();
         while (matchOp('^^')) {
@@ -712,6 +712,7 @@ function parseAndEvaluateTokens(tokens) {
         return left;
     }
 
+    // 処理順13: &&, and
     function parseLogicalAnd() {
         let left = parseEquality();
         while (matchOp('&&')) {
@@ -722,6 +723,7 @@ function parseAndEvaluateTokens(tokens) {
         return left;
     }
 
+    // 処理順12: =, ==, !=, <>
     function parseEquality() {
         let left = parseRelational();
         while (true) {
@@ -738,6 +740,7 @@ function parseAndEvaluateTokens(tokens) {
         return left;
     }
 
+    // 処理順11: <, <=, >, >=
     function parseRelational() {
         const first = parseShift();
         const ops = [];
@@ -768,13 +771,14 @@ function parseAndEvaluateTokens(tokens) {
         return { value: allTrue ? 1 : 0, isTrueSpecial: false };
     }
 
+    // 処理順10: <<, >>
     function parseShift() {
-        let left = parseAdditive();
+        let left = parseConcat();
         while (true) {
             const t = peek();
             if (t && t.type === 'OP' && (t.value === '<<' || t.value === '>>')) {
                 const op = consume().value;
-                const right = parseAdditive();
+                const right = parseConcat();
                 const res = applyNumericBinaryOp(left.value, right.value, op);
                 left = { value: res, isTrueSpecial: false };
             } else {
@@ -784,20 +788,27 @@ function parseAndEvaluateTokens(tokens) {
         return left;
     }
 
+    // 処理順9: & (結合 — 加減より後、ビットシフトより前)
+    function parseConcat() {
+        let left = parseAdditive();
+        while (matchOp('&')) {
+            const right = parseAdditive();
+            const combined = toDisplayString(left.value) + toDisplayString(right.value);
+            left = { value: combined, isTrueSpecial: false };
+        }
+        return left;
+    }
+
+    // 処理順8: +, - (加減 — 結合より優先)
     function parseAdditive() {
         let left = parseMultiplicative();
         while (true) {
             const t = peek();
-            if (t && t.type === 'OP' && (t.value === '+' || t.value === '-' || t.value === '&')) {
+            if (t && t.type === 'OP' && (t.value === '+' || t.value === '-')) {
                 const op = consume().value;
                 const right = parseMultiplicative();
-                if (op === '&') {
-                    const combined = toDisplayString(left.value) + toDisplayString(right.value);
-                    left = { value: combined, isTrueSpecial: false };
-                } else {
-                    const res = applyNumericBinaryOp(left.value, right.value, op);
-                    left = { value: res, isTrueSpecial: false };
-                }
+                const res = applyNumericBinaryOp(left.value, right.value, op);
+                left = { value: res, isTrueSpecial: false };
             } else {
                 break;
             }
@@ -805,6 +816,7 @@ function parseAndEvaluateTokens(tokens) {
         return left;
     }
 
+    // 処理順7: *, ×, /, /., ÷, ÷., %
     function parseMultiplicative() {
         let left = parseExponentiation();
         while (true) {
@@ -821,6 +833,7 @@ function parseAndEvaluateTokens(tokens) {
         return left;
     }
 
+    // 処理順6: ^, **
     function parseExponentiation() {
         const left = parseBraceSlice();
         const t = peek();
@@ -833,6 +846,7 @@ function parseAndEvaluateTokens(tokens) {
         return left;
     }
 
+    // 処理順5: {}
     function parseBraceSlice() {
         let node = parseUnary();
         while (matchPunc('{')) {
@@ -877,6 +891,7 @@ function parseAndEvaluateTokens(tokens) {
         return { value: sliced, isTrueSpecial: false };
     }
 
+    // 処理順4: -, ~, !
     function parseUnary() {
         const t = peek();
         if (t && t.type === 'OP' && (t.value === '-' || t.value === '~' || t.value === '!')) {
@@ -893,6 +908,7 @@ function parseAndEvaluateTokens(tokens) {
         return parsePostfix();
     }
 
+    // 処理順3: 関数(引数), 配列[番号], 辞書[キー]
     function parsePostfix() {
         let node = parsePrimary();
 
@@ -910,7 +926,6 @@ function parseAndEvaluateTokens(tokens) {
 
                 const baseArr = node.identName ? getArray(node.identName) : (Array.isArray(node.value) ? node.value : []);
                 if (matchPunc(']')) {
-                    // 読み取り専用関数へ渡す際に無駄なクローンを避けるため直接参照を保持（代入時は setArray でクローンされる）
                     node = { value: baseArr, isTrueSpecial: false };
                     continue;
                 }
@@ -966,6 +981,7 @@ function parseAndEvaluateTokens(tokens) {
         return node;
     }
 
+    // 処理順1 & 2: 文字列リテラル / (式) / 識別子
     function parsePrimary() {
         const t = peek();
         if (!t) {
@@ -1010,7 +1026,7 @@ function parseAndEvaluateTokens(tokens) {
         if (t.type === 'IDENT') {
             consume();
             const name = t.value;
-            const lower = name.toLowerCase();
+            const lower = toCasicKey(name);
 
             if (matchPunc('(')) {
                 const args = [];

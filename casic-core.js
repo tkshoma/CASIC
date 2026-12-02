@@ -40,7 +40,6 @@ const GREEK_KEY_MAP = {
     KeyZ: { lower: 'ζ', upper: 'Ζ' }  // Zeta
 };
 
-// Windows の Alt+Shift (OS言語切替) フックによって片方のモディファイアフラグが落とされる問題への対策ステート
 const greekModifierState = {
     altDown: false,
     shiftDown: false,
@@ -134,7 +133,6 @@ function getGreekCharFromKeyEvent(e) {
             capsOn ||
             (e.key && e.key.length === 1 && e.key >= 'A' && e.key <= 'Z')
         );
-        // 入力確定後もAlt+Shiftを押し続けている場合は連続入力できるようタイムスタンプを更新
         if (isRecentLatch) {
             greekModifierState.lastLatchTime = Date.now();
         }
@@ -662,6 +660,7 @@ const ASSIGN_OPS = ['/.=', '+=', '-=', '&=', '*=', '/=', '%=', '='];
 
 // ==========================================
 // 3. 変数・配列・辞書のスコープ管理とフォーマット
+//    （_始まりは関数内ではローカル、関数外ではグローバルとして扱う）
 // ==========================================
 
 function toVarStorage(val) {
@@ -683,13 +682,7 @@ function getCurrentCallFrame() {
 function resolveVarScope(rawName) {
     const key = toCasicKey(rawName);
     const frame = getCurrentCallFrame();
-    if (key.startsWith('_')) {
-        if (!frame) {
-            throw new Error('先頭に "_" がついたローカル変数 "' + rawName + '" は関数内でのみ使用できます');
-        }
-        return { isLocal: true, frame: frame, key: key };
-    }
-    if (frame && frame.paramSet.has(key)) {
+    if (frame && (key.startsWith('_') || frame.paramSet.has(key))) {
         return { isLocal: true, frame: frame, key: key };
     }
     return { isLocal: false, frame: null, key: key };
@@ -740,11 +733,8 @@ function stripDictSuffix(name) {
 
 function resolveArrayStore(name) {
     const key = stripArraySuffix(name);
-    if (key.startsWith('_')) {
-        const frame = getCurrentCallFrame();
-        if (!frame) {
-            throw new Error('先頭に "_" がついたローカル配列 "' + name + '" は関数内でのみ使用できます');
-        }
+    const frame = getCurrentCallFrame();
+    if (frame && key.startsWith('_')) {
         return { isLocal: true, store: frame.localArrays, dictStore: frame.localDicts, key: key };
     }
     return { isLocal: false, store: state.arrays, dictStore: state.dicts, key: key };
@@ -752,11 +742,8 @@ function resolveArrayStore(name) {
 
 function resolveDictStore(name) {
     const key = stripDictSuffix(name);
-    if (key.startsWith('_')) {
-        const frame = getCurrentCallFrame();
-        if (!frame) {
-            throw new Error('先頭に "_" がついたローカル辞書 "' + name + '" は関数内でのみ使用できます');
-        }
+    const frame = getCurrentCallFrame();
+    if (frame && key.startsWith('_')) {
         return { isLocal: true, store: frame.localDicts, arrStore: frame.localArrays, key: key };
     }
     return { isLocal: false, store: state.dicts, arrStore: state.arrays, key: key };

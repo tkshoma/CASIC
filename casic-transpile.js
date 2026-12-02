@@ -33,7 +33,7 @@
 })();
 
 // ==========================================
-// 2. 識別子変換・非同期/ゲーム判定・シンボル収集（ギリシャ文字の大文字小文字区別対応）
+// 2. 識別子変換・非同期/ゲーム判定・シンボル収集
 // ==========================================
 
 const GAME_SYS_VARS = new Set(['mouse_x', 'mouse_y', 'mouse_wheel']);
@@ -77,15 +77,14 @@ function isCanonicalSafeIntLiteral(s) {
     return true;
 }
 
+// 関数内の _ 始まりおよび引数はローカル(_l_)、関数外の _ 始まりはグローバル(_v_)として分離
 function toJsVarName(rawName, ctx) {
     const key = normalizeCasicIdent(rawName);
-    if (key.startsWith('_')) {
-        if (ctx && ctx.inFunction) ctx.localVars.add(key);
-        return '_l_' + key;
-    }
-    if (ctx && ctx.inFunction && ctx.paramSet && ctx.paramSet.has(key)) {
-        ctx.localVars.add(key);
-        return '_l_' + key;
+    if (ctx && ctx.inFunction) {
+        if (key.startsWith('_') || (ctx.paramSet && ctx.paramSet.has(key))) {
+            ctx.localVars.add(key);
+            return '_l_' + key;
+        }
     }
     if (ctx) ctx.globalVars.add(key);
     return '_v_' + key;
@@ -93,8 +92,8 @@ function toJsVarName(rawName, ctx) {
 
 function toJsArrName(rawName, ctx) {
     const key = stripArraySuffix(rawName);
-    if (key.startsWith('_')) {
-        if (ctx && ctx.inFunction) ctx.localArrays.add(key);
+    if (ctx && ctx.inFunction && key.startsWith('_')) {
+        ctx.localArrays.add(key);
         return '_la_' + key;
     }
     if (ctx) ctx.globalArrays.add(key);
@@ -103,8 +102,8 @@ function toJsArrName(rawName, ctx) {
 
 function toJsDictName(rawName, ctx) {
     const key = stripDictSuffix(rawName);
-    if (key.startsWith('_')) {
-        if (ctx && ctx.inFunction) ctx.localDicts.add(key);
+    if (ctx && ctx.inFunction && key.startsWith('_')) {
+        ctx.localDicts.add(key);
         return '_ld_' + key;
     }
     if (ctx) ctx.globalDicts.add(key);
@@ -118,14 +117,18 @@ function toJsFuncName(rawName) {
 
 function isKnownDictInCtx(rawName, ctx) {
     const key = stripDictSuffix(rawName);
-    if (ctx && ctx.inFunction && ctx.localDicts.has(key)) return true;
+    if (ctx && ctx.inFunction && key.startsWith('_')) {
+        return ctx.localDicts.has(key);
+    }
     if (ctx && ctx.globalDicts.has(key)) return true;
     return hasDict(key);
 }
 
 function isKnownArrInCtx(rawName, ctx) {
     const key = stripArraySuffix(rawName);
-    if (ctx && ctx.inFunction && ctx.localArrays.has(key)) return true;
+    if (ctx && ctx.inFunction && key.startsWith('_')) {
+        return ctx.localArrays.has(key);
+    }
     if (ctx && ctx.globalArrays.has(key)) return true;
     return hasArray(key);
 }
@@ -345,7 +348,7 @@ function preScanSymbolsForTranspile(lines, cfStructure, ctx) {
 }
 
 // ==========================================
-// 3. 式のトークナイザ & JSコード生成パーサ
+// 3. 式のトークナイザ & JSコード生成パーサ（処理順 1〜15）
 // ==========================================
 
 function transpileArrayLiteralRaw(rawStr, ctx) {
@@ -613,7 +616,10 @@ function resolveIdentifierNodeAsCollectionOrVar(node, ctx) {
         return '_rt.getSysVar(' + JSON.stringify(key) + ', ' + toJsVarName(key, ctx) + ')';
     }
 
-    const isVarKnown = (ctx.inFunction && (key.startsWith('_') || (ctx.paramSet && ctx.paramSet.has(key)) || ctx.localVars.has(key))) || ctx.globalVars.has(key);
+    const isVarKnown = ctx.inFunction
+        ? (key.startsWith('_') ? ctx.localVars.has(key) : ((ctx.paramSet && ctx.paramSet.has(key)) || ctx.localVars.has(key) || ctx.globalVars.has(key)))
+        : ctx.globalVars.has(key);
+
     if (!isVarKnown) {
         if (isKnownArrInCtx(key, ctx)) return toJsArrName(key, ctx);
         if (isKnownDictInCtx(key, ctx)) return toJsDictName(key, ctx);
@@ -632,7 +638,9 @@ function transpileArgAllowingCollection(exprStr, ctx) {
     }
     if (isValidVarIdentifier(s)) {
         const key = normalizeCasicIdent(s);
-        const isVarKnown = (ctx.inFunction && (key.startsWith('_') || (ctx.paramSet && ctx.paramSet.has(key)) || ctx.localVars.has(key))) || ctx.globalVars.has(key);
+        const isVarKnown = ctx.inFunction
+            ? (key.startsWith('_') ? ctx.localVars.has(key) : ((ctx.paramSet && ctx.paramSet.has(key)) || ctx.localVars.has(key) || ctx.globalVars.has(key)))
+            : ctx.globalVars.has(key);
         if (!isVarKnown) {
             if (isKnownDictInCtx(key, ctx)) return toJsDictName(key, ctx);
             if (isKnownArrInCtx(key, ctx)) return toJsArrName(key, ctx);
@@ -663,6 +671,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         return false;
     }
 
+    // 処理順15: ||, or
     function parseLogicalOr() {
         let left = parseLogicalXor();
         while (matchOp('||')) {
@@ -677,6 +686,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         return left;
     }
 
+    // 処理順14: ^^, xor
     function parseLogicalXor() {
         let left = parseLogicalAnd();
         while (matchOp('^^')) {
@@ -693,6 +703,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         return left;
     }
 
+    // 処理順13: &&, and
     function parseLogicalAnd() {
         let left = parseEquality();
         while (matchOp('&&')) {
@@ -707,6 +718,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         return left;
     }
 
+    // 処理順12: =, ==, !=, <>
     function parseEquality() {
         let left = parseRelational();
         while (true) {
@@ -729,6 +741,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         return left;
     }
 
+    // 処理順11: <, <=, >, >=
     function parseRelational() {
         const first = parseShift();
         const ops = [];
@@ -764,13 +777,14 @@ function transpileTokensToJsNode(tokens, ctx) {
         };
     }
 
+    // 処理順10: <<, >>
     function parseShift() {
-        let left = parseAdditive();
+        let left = parseConcat();
         while (true) {
             const t = peek();
             if (t && t.type === 'OP' && (t.value === '<<' || t.value === '>>')) {
                 const op = consume().value;
-                const right = parseAdditive();
+                const right = parseConcat();
                 left = {
                     code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')',
                     isTrueSpecial: false,
@@ -784,28 +798,35 @@ function transpileTokensToJsNode(tokens, ctx) {
         return left;
     }
 
+    // 処理順9: & (結合 — 加減より後、ビットシフトより前)
+    function parseConcat() {
+        let left = parseAdditive();
+        while (matchOp('&')) {
+            const right = parseAdditive();
+            left = {
+                code: '(_rt.disp(' + left.code + ') + _rt.disp(' + right.code + '))',
+                isTrueSpecial: false,
+                isBoolInt: false,
+                isDirectVarVal: false
+            };
+        }
+        return left;
+    }
+
+    // 処理順8: +, - (加減 — 結合より優先)
     function parseAdditive() {
         let left = parseMultiplicative();
         while (true) {
             const t = peek();
-            if (t && t.type === 'OP' && (t.value === '+' || t.value === '-' || t.value === '&')) {
+            if (t && t.type === 'OP' && (t.value === '+' || t.value === '-')) {
                 const op = consume().value;
                 const right = parseMultiplicative();
-                if (op === '&') {
-                    left = {
-                        code: '(_rt.disp(' + left.code + ') + _rt.disp(' + right.code + '))',
-                        isTrueSpecial: false,
-                        isBoolInt: false,
-                        isDirectVarVal: false
-                    };
-                } else {
-                    left = {
-                        code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')',
-                        isTrueSpecial: false,
-                        isBoolInt: false,
-                        isDirectVarVal: true
-                    };
-                }
+                left = {
+                    code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')',
+                    isTrueSpecial: false,
+                    isBoolInt: false,
+                    isDirectVarVal: true
+                };
             } else {
                 break;
             }
@@ -813,6 +834,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         return left;
     }
 
+    // 処理順7: *, ×, /, /., ÷, ÷., %
     function parseMultiplicative() {
         let left = parseExponentiation();
         while (true) {
@@ -833,6 +855,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         return left;
     }
 
+    // 処理順6: ^, **
     function parseExponentiation() {
         const left = parseBraceSlice();
         const t = peek();
@@ -849,6 +872,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         return left;
     }
 
+    // 処理順5: {}
     function parseBraceSlice() {
         let node = parseUnary();
         while (matchPunc('{')) {
@@ -896,6 +920,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         };
     }
 
+    // 処理順4: -, ~, !
     function parseUnary() {
         const t = peek();
         if (t && t.type === 'OP' && (t.value === '-' || t.value === '~' || t.value === '!')) {
@@ -920,6 +945,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         return parsePostfix();
     }
 
+    // 処理順3: 関数(引数), 配列[番号], 辞書[キー]
     function parsePostfix() {
         let node = parsePrimary();
 
@@ -1019,6 +1045,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         return node;
     }
 
+    // 処理順1 & 2: リテラル / (式) / 識別子
     function parsePrimary() {
         const t = peek();
         if (!t) return { code: '""', isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true };
@@ -1431,6 +1458,18 @@ function transpileStatementToJs(stmtRaw, lineIdx, indent, ctx) {
 
     const varAssign = tryTranspileVariableAssignment(trimmed, ctx);
     if (varAssign !== null) return indent + varAssign;
+
+    // ユーザー定義関数の単独呼び出し（日本語名・ギリシャ文字名・_始まり名にも対応）
+    let identEnd = 0;
+    if (isVarStartChar(trimmed[0])) {
+        identEnd = 1;
+        while (identEnd < trimmed.length && isIdentPartChar(trimmed[identEnd])) identEnd++;
+    }
+    const firstWordKey = identEnd > 0 ? normalizeCasicIdent(trimmed.slice(0, identEnd)) : '';
+    const restAfterIdent = identEnd > 0 ? cleanText(trimmed.slice(identEnd)) : '';
+    if (firstWordKey !== '' && restAfterIdent.startsWith('(') && !COMMAND_KEYWORDS.has(firstWordKey) && ctx.userFunctions.has(firstWordKey)) {
+        return indent + transpileExpressionToJs(trimmed, ctx) + ';';
+    }
 
     const cmdLen = readCommandWordLength(trimmed);
     if (cmdLen === 0) {
@@ -3652,19 +3691,16 @@ function transpileCasicToJs(includeRuntime, exportAsHtml) {
     const declLines = [];
     if (ctx.globalVars.size > 0) {
         const vList = Array.from(ctx.globalVars)
-            .filter(function(v) { return !v.startsWith('_'); })
             .map(function(v) { return '_v_' + v + ' = ""'; });
         if (vList.length > 0) declLines.push('let ' + vList.join(', ') + ';');
     }
     if (ctx.globalArrays.size > 0) {
         const aList = Array.from(ctx.globalArrays)
-            .filter(function(a) { return !a.startsWith('_'); })
             .map(function(a) { return '_a_' + a + ' = []'; });
         if (aList.length > 0) declLines.push('let ' + aList.join(', ') + ';');
     }
     if (ctx.globalDicts.size > 0) {
         const dList = Array.from(ctx.globalDicts)
-            .filter(function(d) { return !d.startsWith('_'); })
             .map(function(d) { return '_d_' + d + ' = {}'; });
         if (dList.length > 0) declLines.push('let ' + dList.join(', ') + ';');
     }
