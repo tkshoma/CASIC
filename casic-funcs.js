@@ -5,38 +5,38 @@
 function formatCleanMathResult(val) {
     if (!Number.isFinite(val)) return formatFloatStorage(val);
     const cleaned = Number(val.toPrecision(15));
-    if (Object.is(cleaned, -0)) return "0";
-    return String(cleaned);
+    if (Object.is(cleaned, -0)) return 0;
+    return Number.isSafeInteger(cleaned) ? cleaned : String(cleaned);
 }
 
 function executeTrigFunction(mode, degRaw) {
-    const deg = parseCasicNumber(degRaw).num;
-    if (!Number.isFinite(deg)) return "0";
+    const deg = toCasicNum(degRaw);
+    if (!Number.isFinite(deg)) return 0;
 
     const norm360 = ((deg % 360) + 360) % 360;
     const norm180 = ((deg % 180) + 180) % 180;
     const rad = deg * (Math.PI / 180);
 
     if (mode === 'sin') {
-        if (norm180 === 0) return "0";
-        if (norm360 === 90) return "1";
-        if (norm360 === 270) return "-1";
+        if (norm180 === 0) return 0;
+        if (norm360 === 90) return 1;
+        if (norm360 === 270) return -1;
         return formatCleanMathResult(Math.sin(rad));
     }
     if (mode === 'cos') {
-        if (norm360 === 0) return "1";
-        if (norm360 === 180) return "-1";
-        if (norm360 === 90 || norm360 === 270) return "0";
+        if (norm360 === 0) return 1;
+        if (norm360 === 180) return -1;
+        if (norm360 === 90 || norm360 === 270) return 0;
         return formatCleanMathResult(Math.cos(rad));
     }
     if (mode === 'tan') {
-        if (norm180 === 0) return "0";
-        if (norm180 === 45) return "1";
-        if (norm180 === 135) return "-1";
+        if (norm180 === 0) return 0;
+        if (norm180 === 45) return 1;
+        if (norm180 === 135) return -1;
         if (norm180 === 90) return "inf";
         return formatCleanMathResult(Math.tan(rad));
     }
-    return "0";
+    return 0;
 }
 
 function executeSqueezeFunction(args) {
@@ -150,7 +150,7 @@ function executeBetweenGetFunction(args) {
     const s2 = toDisplayString(args[1]);
     const s3 = toDisplayString(args[2]);
     const n = (args.length >= 4 && cleanText(args[3]) !== '')
-        ? Math.trunc(parseCasicNumber(args[3]).num)
+        ? Math.trunc(toCasicNum(args[3]))
         : 1;
 
     if (s2 === '' || s3 === '' || n === 0) return "";
@@ -210,7 +210,7 @@ function executeBetweenListFunction(args) {
     const s2 = toDisplayString(args[1]);
     const s3 = toDisplayString(args[2]);
     const n = (args.length >= 4 && cleanText(args[3]) !== '')
-        ? Math.trunc(parseCasicNumber(args[3]).num)
+        ? Math.trunc(toCasicNum(args[3]))
         : 1;
 
     if (s2 === '' || s3 === '' || n === 0) return [];
@@ -335,7 +335,7 @@ function executeAtFunction(argResults) {
         const keyOrIdx = argResults[i].value;
 
         if (Array.isArray(current)) {
-            const idx = Math.trunc(parseCasicNumber(keyOrIdx).num);
+            const idx = Math.trunc(toCasicNum(keyOrIdx));
             if (idx < 1 || idx > current.length) return "";
             current = current[idx - 1];
         } else if (isPlainDictObject(current)) {
@@ -353,7 +353,7 @@ function executeAtFunction(argResults) {
     if (isPlainDictObject(current)) {
         return formatDictAsJsonString(current);
     }
-    return String(current);
+    return toVarStorage(current);
 }
 
 function executeBinarySearchFunction(targetArr, x, opStr) {
@@ -368,7 +368,7 @@ function executeBinarySearchFunction(targetArr, x, opStr) {
             if (compareCasicNumericSort(targetArr[mid], x) < 0) lo = mid + 1;
             else hi = mid;
         }
-        return String(lo + 1);
+        return lo + 1;
     }
 
     if (mode === '>') {
@@ -379,7 +379,7 @@ function executeBinarySearchFunction(targetArr, x, opStr) {
             if (compareCasicNumericSort(targetArr[mid], x) <= 0) lo = mid + 1;
             else hi = mid;
         }
-        return String(lo + 1);
+        return lo + 1;
     }
 
     if (mode === '<=') {
@@ -390,7 +390,7 @@ function executeBinarySearchFunction(targetArr, x, opStr) {
             if (compareCasicNumericSort(targetArr[mid], x) <= 0) lo = mid + 1;
             else hi = mid;
         }
-        return String(lo);
+        return lo;
     }
 
     if (mode === '<') {
@@ -401,7 +401,7 @@ function executeBinarySearchFunction(targetArr, x, opStr) {
             if (compareCasicNumericSort(targetArr[mid], x) < 0) lo = mid + 1;
             else hi = mid;
         }
-        return String(lo);
+        return lo;
     }
 
     throw new Error('bs関数の第3引数（不等号）には ">=", ">", "<=", "<" のいずれかを指定してください');
@@ -435,7 +435,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         return readNextInputToken(customSep, false).token;
     }
     if (funcNameLower === 'charcheck') {
-        const n = args.length === 0 ? 1 : Math.max(0, Math.trunc(parseCasicNumber(args[0]).num));
+        const n = args.length === 0 ? 1 : Math.max(0, Math.trunc(toCasicNum(args[0])));
         return readInputChars(n, false);
     }
     if (funcNameLower === 'allcheck') {
@@ -444,31 +444,37 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
 
     // 2. 計算の関数
     if (funcNameLower === 'abs') {
-        if (args.length === 0) return "0";
-        const p = parseCasicNumber(args[0]);
-        if (p.kind === 'bigint') return (p.big < 0n ? -p.big : p.big).toString() + 'n';
-        if (p.kind === 'float') return formatFloatStorage(Math.abs(p.num));
-        return String(Math.abs(p.num));
+        if (args.length === 0) return 0;
+        const v = args[0];
+        if (typeof v === 'number') return Math.abs(v);
+        const r = getCasicNumRank(v);
+        if (r === 2) {
+            const b = toCasicBig(v);
+            return (b < 0n ? -b : b).toString() + 'n';
+        }
+        if (r === 3) return formatFloatStorage(Math.abs(toCasicNum(v)));
+        const res = Math.abs(toCasicNum(v));
+        return Number.isSafeInteger(res) ? res : String(res);
     }
     if (funcNameLower === 'not') {
-        if (args.length === 0) return "1";
-        return isCasicTruthy(args[0]) ? "0" : "1";
+        if (args.length === 0) return 1;
+        return isCasicTruthy(args[0]) ? 0 : 1;
     }
     if (funcNameLower === 'sqrt') {
         if (args.length === 0) return "0.0";
-        const p = parseCasicNumber(args[0]);
-        if (p.num < 0) throw new Error('sqrt関数に負の数は指定できません');
-        return formatFloatStorage(Math.sqrt(p.num));
+        const n = toCasicNum(args[0]);
+        if (n < 0) throw new Error('sqrt関数に負の数は指定できません');
+        return formatFloatStorage(Math.sqrt(n));
     }
     if (funcNameLower === 'round' || funcNameLower === 'floor' || funcNameLower === 'ceil' || funcNameLower === 'trunc') {
-        if (args.length === 0) return "0";
+        if (args.length === 0) return 0;
         return applyRoundingFunction(funcNameLower, args[0], args.length >= 2 ? args[1] : null);
     }
     if (funcNameLower === 'fix') {
         if (args.length === 0) return "0";
         const n1Val = args[0];
         const n2Val = args.length >= 2 ? args[1] : 0;
-        const n2 = Math.max(0, Math.trunc(parseCasicNumber(n2Val).num));
+        const n2 = Math.max(0, Math.trunc(toCasicNum(n2Val)));
         let rawStr = applyRoundingFunction('round', n1Val, String(-n2));
         if (n2 > 0) {
             if (rawStr.indexOf('.') === -1) rawStr += '.';
@@ -489,29 +495,34 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         } else {
             items = args;
         }
-        const nums = [];
-        for (let i = 0; i < items.length; i++) {
-            const s = String(items[i]);
-            if (isNumericLiteralString(s)) {
-                nums.push({ raw: s, parsed: parseCasicNumber(s) });
-            }
-        }
         if (funcNameLower === 'sum') {
-            let acc = "0";
-            for (let i = 0; i < nums.length; i++) {
-                acc = applyNumericBinaryOp(acc, nums[i].raw, '+');
+            let acc = 0;
+            for (let i = 0; i < items.length; i++) {
+                const cur = items[i];
+                if (typeof cur === 'number' && typeof acc === 'number' && Number.isSafeInteger(acc + cur)) {
+                    acc += cur;
+                    continue;
+                }
+                if (isNumericLiteralString(cur)) {
+                    acc = applyNumericBinaryOp(acc, cur, '+');
+                }
             }
             return acc;
         }
-        if (nums.length === 0) return "0";
-        let best = nums[0];
-        for (let i = 1; i < nums.length; i++) {
-            const cmp = compareCasicNumericSort(nums[i].raw, best.raw);
-            if ((funcNameLower === 'min' && cmp < 0) || (funcNameLower === 'max' && cmp > 0)) {
-                best = nums[i];
+        let best = null;
+        for (let i = 0; i < items.length; i++) {
+            const cur = items[i];
+            if (!isNumericLiteralString(cur)) continue;
+            if (best === null) {
+                best = cur;
+            } else {
+                const cmp = compareCasicNumericSort(cur, best);
+                if ((funcNameLower === 'min' && cmp < 0) || (funcNameLower === 'max' && cmp > 0)) {
+                    best = cur;
+                }
             }
         }
-        return best.raw;
+        return best !== null ? best : 0;
     }
     if (funcNameLower === 'gcd' || funcNameLower === 'lcm') {
         let items = [];
@@ -521,36 +532,37 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         } else {
             items = args;
         }
-        if (items.length === 0) return "0";
+        if (items.length === 0) return 0;
         let hasBig = false;
         const bigList = items.map(function(x) {
-            const p = parseCasicNumber(x);
-            if (p.rank === 2) hasBig = true;
-            return p.big;
+            if (getCasicNumRank(x) === 2) hasBig = true;
+            return toCasicBig(x);
         });
         let acc = bigList[0] < 0n ? -bigList[0] : bigList[0];
         for (let i = 1; i < bigList.length; i++) {
             acc = (funcNameLower === 'gcd') ? bigIntGcd(acc, bigList[i]) : bigIntLcm(acc, bigList[i]);
         }
-        return hasBig ? (acc.toString() + 'n') : acc.toString();
+        if (hasBig) return acc.toString() + 'n';
+        const numRes = Number(acc);
+        return Number.isSafeInteger(numRes) ? numRes : acc.toString();
     }
     if (funcNameLower === 'base') {
         if (args.length === 2) {
-            const rTo = parseCasicNumber(args[1]).num;
+            const rTo = toCasicNum(args[1]);
             return convertBaseCasic(args[0], 10, rTo);
         }
         if (args.length >= 3) {
-            const rFrom = parseCasicNumber(args[1]).num;
-            const rTo = parseCasicNumber(args[2]).num;
+            const rFrom = toCasicNum(args[1]);
+            const rTo = toCasicNum(args[2]);
             return convertBaseCasic(args[0], rFrom, rTo);
         }
         throw new Error('base関数には2つまたは3つの引数が必要です');
     }
     if (funcNameLower === 'clamp') {
         if (args.length < 3) throw new Error('clamp関数には3つの引数 clamp(n1, n2, n3) が必要です');
-        const v1 = String(args[0]);
-        const v2 = String(args[1]);
-        const v3 = String(args[2]);
+        const v1 = args[0];
+        const v2 = args[1];
+        const v3 = args[2];
         const lo = compareCasicNumericSort(v2, v3) <= 0 ? v2 : v3;
         const hi = compareCasicNumericSort(v2, v3) <= 0 ? v3 : v2;
         if (compareCasicNumericSort(v1, lo) < 0) return lo;
@@ -559,10 +571,10 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     }
     if (funcNameLower === 'dist') {
         if (args.length < 2) throw new Error('dist関数には少なくとも2つの引数 dist(n1, n2, [n3, n4]) が必要です');
-        const x1 = parseCasicNumber(args[0]).num;
-        const y1 = parseCasicNumber(args[1]).num;
-        const x2 = (args.length >= 3 && cleanText(args[2]) !== '') ? parseCasicNumber(args[2]).num : 0;
-        const y2 = (args.length >= 4 && cleanText(args[3]) !== '') ? parseCasicNumber(args[3]).num : 0;
+        const x1 = toCasicNum(args[0]);
+        const y1 = toCasicNum(args[1]);
+        const x2 = (args.length >= 3 && cleanText(args[2]) !== '') ? toCasicNum(args[2]) : 0;
+        const y2 = (args.length >= 4 && cleanText(args[3]) !== '') ? toCasicNum(args[3]) : 0;
         return formatCleanMathResult(Math.hypot(x2 - x1, y2 - y1));
     }
     if (funcNameLower === 'sin' || funcNameLower === 'cos' || funcNameLower === 'tan') {
@@ -571,8 +583,8 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     }
     if (funcNameLower === 'atan2') {
         if (args.length < 2) throw new Error('atan2関数には2つの引数 atan2(x, y) が必要です');
-        const x = parseCasicNumber(args[0]).num;
-        const y = parseCasicNumber(args[1]).num;
+        const x = toCasicNum(args[0]);
+        const y = toCasicNum(args[1]);
         const deg = Math.atan2(y, x) * (180 / Math.PI);
         return formatCleanMathResult(deg);
     }
@@ -589,15 +601,15 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         let dx = 0;
         let dy = 0;
         if (args.length >= 4) {
-            const x1 = parseCasicNumber(args[0]).num;
-            const y1 = parseCasicNumber(args[1]).num;
-            const x2 = parseCasicNumber(args[2]).num;
-            const y2 = parseCasicNumber(args[3]).num;
+            const x1 = toCasicNum(args[0]);
+            const y1 = toCasicNum(args[1]);
+            const x2 = toCasicNum(args[2]);
+            const y2 = toCasicNum(args[3]);
             dx = x2 - x1;
             dy = y2 - y1;
         } else {
-            dx = parseCasicNumber(args[0]).num;
-            dy = parseCasicNumber(args[1]).num;
+            dx = toCasicNum(args[0]);
+            dy = toCasicNum(args[1]);
         }
         const deg = Math.atan2(dx, dy) * (180 / Math.PI);
         return formatCleanMathResult(deg);
@@ -606,26 +618,30 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     // 3. ビット演算の関数
     if (funcNameLower === 'band' || funcNameLower === 'bor' || funcNameLower === 'bxor') {
         if (args.length < 2) throw new Error(funcNameLower + '関数には2つの引数が必要です');
-        const p1 = parseCasicNumber(args[0]);
-        const p2 = parseCasicNumber(args[1]);
-        const isBig = (p1.rank === 2 || p2.rank === 2);
+        const isBig = (getCasicNumRank(args[0]) === 2 || getCasicNumRank(args[1]) === 2);
+        const b1 = toCasicBig(args[0]);
+        const b2 = toCasicBig(args[1]);
         let res = 0n;
-        if (funcNameLower === 'band') res = p1.big & p2.big;
-        else if (funcNameLower === 'bor') res = p1.big | p2.big;
-        else if (funcNameLower === 'bxor') res = xorBig(p1.big, p2.big);
-        return isBig ? (res.toString() + 'n') : res.toString();
+        if (funcNameLower === 'band') res = b1 & b2;
+        else if (funcNameLower === 'bor') res = b1 | b2;
+        else if (funcNameLower === 'bxor') res = xorBig(b1, b2);
+        if (isBig) return res.toString() + 'n';
+        const numRes = Number(res);
+        return Number.isSafeInteger(numRes) ? numRes : res.toString();
     }
     if (funcNameLower === 'bnot') {
         if (args.length < 1) throw new Error('bnot関数には1つの引数が必要です');
-        const p = parseCasicNumber(args[0]);
-        const res = ~p.big;
-        return p.rank === 2 ? (res.toString() + 'n') : res.toString();
+        const isBig = (getCasicNumRank(args[0]) === 2);
+        const res = ~toCasicBig(args[0]);
+        if (isBig) return res.toString() + 'n';
+        const numRes = Number(res);
+        return Number.isSafeInteger(numRes) ? numRes : res.toString();
     }
 
     // 4. ハッシュ・乱数の関数
     if (funcNameLower === 'rand') {
         const r = nextRandomFloat01();
-        if (args.length === 0) return r < 0.5 ? "0" : "1";
+        if (args.length === 0) return r < 0.5 ? 0 : 1;
         if (args.length === 1) {
             const firstResolved = resolveArgAsCollectionOrValue(argResults[0]);
             if (Array.isArray(firstResolved)) {
@@ -633,52 +649,52 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
                 const idx = Math.floor(r * firstResolved.length);
                 return firstResolved[idx];
             }
-            const n = Math.trunc(parseCasicNumber(firstResolved).num);
-            if (n < 1) return "0";
-            return String(Math.floor(r * n) + 1);
+            const n = Math.trunc(toCasicNum(firstResolved));
+            if (n < 1) return 0;
+            return Math.floor(r * n) + 1;
         }
-        const n1 = Math.trunc(parseCasicNumber(args[0]).num);
-        const n2 = Math.trunc(parseCasicNumber(args[1]).num);
+        const n1 = Math.trunc(toCasicNum(args[0]));
+        const n2 = Math.trunc(toCasicNum(args[1]));
         const lo = Math.min(n1, n2);
         const hi = Math.max(n1, n2);
-        return String(Math.floor(r * (hi - lo + 1)) + lo);
+        return Math.floor(r * (hi - lo + 1)) + lo;
     }
     if (funcNameLower === 'rand.') {
         const r = nextRandomFloat01();
         if (args.length === 0) return formatFloatStorage(r);
         if (args.length === 1) {
-            const n = parseCasicNumber(args[0]).num;
+            const n = toCasicNum(args[0]);
             return formatFloatStorage(r * n);
         }
-        const n1 = parseCasicNumber(args[0]).num;
-        const n2 = parseCasicNumber(args[1]).num;
+        const n1 = toCasicNum(args[0]);
+        const n2 = toCasicNum(args[1]);
         return formatFloatStorage(n1 + r * (n2 - n1));
     }
     if (funcNameLower === 'hrand') {
         const sKey = args.length >= 1 ? toDisplayString(args[0]) : "";
         const r = hashRandomFloat01(sKey);
-        if (args.length <= 1) return r < 0.5 ? "0" : "1";
+        if (args.length <= 1) return r < 0.5 ? 0 : 1;
         if (args.length === 2) {
-            const n = Math.trunc(parseCasicNumber(args[1]).num);
-            if (n < 1) return "0";
-            return String(Math.floor(r * n) + 1);
+            const n = Math.trunc(toCasicNum(args[1]));
+            if (n < 1) return 0;
+            return Math.floor(r * n) + 1;
         }
-        const n1 = Math.trunc(parseCasicNumber(args[1]).num);
-        const n2 = Math.trunc(parseCasicNumber(args[2]).num);
+        const n1 = Math.trunc(toCasicNum(args[1]));
+        const n2 = Math.trunc(toCasicNum(args[2]));
         const lo = Math.min(n1, n2);
         const hi = Math.max(n1, n2);
-        return String(Math.floor(r * (hi - lo + 1)) + lo);
+        return Math.floor(r * (hi - lo + 1)) + lo;
     }
     if (funcNameLower === 'hrand.') {
         const sKey = args.length >= 1 ? toDisplayString(args[0]) : "";
         const r = hashRandomFloat01(sKey);
         if (args.length <= 1) return formatFloatStorage(r);
         if (args.length === 2) {
-            const n = parseCasicNumber(args[1]).num;
+            const n = toCasicNum(args[1]);
             return formatFloatStorage(r * n);
         }
-        const n1 = parseCasicNumber(args[1]).num;
-        const n2 = parseCasicNumber(args[2]).num;
+        const n1 = toCasicNum(args[1]);
+        const n2 = toCasicNum(args[2]);
         return formatFloatStorage(n1 + r * (n2 - n1));
     }
     if (funcNameLower === 'hash') {
@@ -700,73 +716,81 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     }
     if (funcNameLower === 'big') {
         if (args.length === 0) return "0n";
-        const p = parseCasicNumber(args[0]);
-        return p.big.toString() + 'n';
+        return toCasicBig(args[0]).toString() + 'n';
     }
     if (funcNameLower === 'num') {
-        if (args.length === 0) return "0";
-        const p = parseCasicNumber(args[0]);
-        return p.kind === 'float' ? formatFloatStorage(p.num) : String(Math.trunc(p.num));
+        if (args.length === 0) return 0;
+        const v = args[0];
+        if (typeof v === 'number') return Math.trunc(v);
+        if (getCasicNumRank(v) === 3) return formatFloatStorage(toCasicNum(v));
+        const tr = Math.trunc(toCasicNum(v));
+        return Number.isSafeInteger(tr) ? tr : String(tr);
     }
 
-    // 6 & 7. 文字列・配列共通 & 文字列の関数
+    // 6 & 7. 文字列・配列共通 & 文字列の関数（非サロゲート高速パス & O(N) uniq）
     if (funcNameLower === 'chr') {
         if (args.length === 0) return "";
-        const code = Math.trunc(parseCasicNumber(args[0]).num);
+        const code = Math.trunc(toCasicNum(args[0]));
         return String.fromCodePoint(code);
     }
     if (funcNameLower === 'ord') {
-        if (args.length === 0) return "0";
+        if (args.length === 0) return 0;
         const s = toDisplayString(args[0]);
-        return s.length > 0 ? String(s.codePointAt(0)) : "0";
+        return s.length > 0 ? s.codePointAt(0) : 0;
     }
     if (funcNameLower === 'uni') {
         if (args.length === 0) return "";
         const raw = toDisplayString(args[0]);
-        const chars = Array.from(raw);
-        if (chars.length === 1) return String(chars[0].codePointAt(0));
+        const isSurr = hasSurrogatePair(raw);
+        const chars = isSurr ? Array.from(raw) : raw;
+        if (chars.length === 1) return raw.codePointAt(0);
         if (isIntString(raw)) return String.fromCodePoint(Math.trunc(Number(raw)));
-        return chars.map(function(c) { return String(c.codePointAt(0)); });
+        return (isSurr ? chars : raw.split('')).map(function(c) { return c.codePointAt(0); });
     }
     if (funcNameLower === 'len') {
-        if (args.length === 0) return "0";
+        if (args.length === 0) return 0;
         const target = resolveArgAsCollectionOrValue(argResults[0]);
-        if (Array.isArray(target)) return String(target.length);
-        if (isPlainDictObject(target)) return String(Object.keys(target).length);
-        return String(Array.from(toDisplayString(target)).length);
+        if (Array.isArray(target)) return target.length;
+        if (isPlainDictObject(target)) return Object.keys(target).length;
+        const s = toDisplayString(target);
+        return hasSurrogatePair(s) ? Array.from(s).length : s.length;
     }
     if (funcNameLower === 'rev') {
         if (args.length === 0) return "";
         const target = resolveArgAsCollectionOrValue(argResults[0]);
         if (Array.isArray(target)) return target.slice().reverse();
-        return Array.from(toDisplayString(target)).reverse().join('');
+        const s = toDisplayString(target);
+        return (hasSurrogatePair(s) ? Array.from(s) : s.split('')).reverse().join('');
     }
     if (funcNameLower === 'sort') {
         if (args.length === 0) return "";
         const target = resolveArgAsCollectionOrValue(argResults[0]);
         if (Array.isArray(target)) return target.slice().sort(compareCasicNumericSort);
-        return Array.from(toDisplayString(target)).sort().join('');
+        const s = toDisplayString(target);
+        return (hasSurrogatePair(s) ? Array.from(s) : s.split('')).sort().join('');
     }
     if (funcNameLower === 'dsort') {
         if (args.length === 0) return "";
         const target = resolveArgAsCollectionOrValue(argResults[0]);
         if (Array.isArray(target)) return target.slice().sort(compareCasicDictSort);
-        return Array.from(toDisplayString(target)).sort().join('');
+        const s = toDisplayString(target);
+        return (hasSurrogatePair(s) ? Array.from(s) : s.split('')).sort().join('');
     }
     if (funcNameLower === 'find') {
-        if (args.length < 2) return "0";
+        if (args.length < 2) return 0;
         const target = resolveArgAsCollectionOrValue(argResults[0]);
         const needle = args[1];
         if (Array.isArray(target)) {
             for (let i = 0; i < target.length; i++) {
-                if (areCasicValuesEqual(target[i], needle)) return String(i + 1);
+                if (areCasicValuesEqual(target[i], needle)) return i + 1;
             }
-            return "0";
+            return 0;
         }
         const str = toDisplayString(target);
         const sub = toDisplayString(needle);
         const idx = str.indexOf(sub);
-        return idx === -1 ? "0" : String(Array.from(str.slice(0, idx)).length + 1);
+        if (idx === -1) return 0;
+        return hasSurrogatePair(str) ? (Array.from(str.slice(0, idx)).length + 1) : (idx + 1);
     }
     if (funcNameLower === 'count') {
         if (args.length === 0) return {};
@@ -777,7 +801,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
             if (Array.isArray(target)) {
                 for (let i = 0; i < target.length; i++) {
                     const k = toDisplayString(target[i]);
-                    freqDict[k] = String((Number(freqDict[k] || 0)) + 1);
+                    freqDict[k] = (Number(freqDict[k] || 0)) + 1;
                 }
                 return freqDict;
             }
@@ -785,14 +809,22 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
                 const keys = Object.keys(target);
                 for (let i = 0; i < keys.length; i++) {
                     const k = toDisplayString(target[keys[i]]);
-                    freqDict[k] = String((Number(freqDict[k] || 0)) + 1);
+                    freqDict[k] = (Number(freqDict[k] || 0)) + 1;
                 }
                 return freqDict;
             }
-            const chars = Array.from(toDisplayString(target));
+            const str = toDisplayString(target);
+            if (!hasSurrogatePair(str)) {
+                for (let i = 0; i < str.length; i++) {
+                    const ch = str[i];
+                    freqDict[ch] = (Number(freqDict[ch] || 0)) + 1;
+                }
+                return freqDict;
+            }
+            const chars = Array.from(str);
             for (let i = 0; i < chars.length; i++) {
                 const ch = chars[i];
-                freqDict[ch] = String((Number(freqDict[ch] || 0)) + 1);
+                freqDict[ch] = (Number(freqDict[ch] || 0)) + 1;
             }
             return freqDict;
         }
@@ -803,7 +835,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
             for (let i = 0; i < target.length; i++) {
                 if (areCasicValuesEqual(target[i], needle)) c++;
             }
-            return String(c);
+            return c;
         }
         if (isPlainDictObject(target)) {
             let c = 0;
@@ -811,12 +843,12 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
             for (let i = 0; i < keys.length; i++) {
                 if (areCasicValuesEqual(target[keys[i]], needle)) c++;
             }
-            return String(c);
+            return c;
         }
         const str = toDisplayString(target);
         const sub = toDisplayString(needle);
-        if (sub === '') return "0";
-        return String(str.split(sub).length - 1);
+        if (sub === '') return 0;
+        return str.split(sub).length - 1;
     }
     if (funcNameLower === 'replace') {
         if (args.length < 2) return args[0] || "";
@@ -837,7 +869,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         const rawParts = s1.split(s2);
         const filteredParts = rawParts.filter(function(item) { return item !== ''; });
         if (args.length <= 2) return filteredParts;
-        const nIdx = Math.trunc(parseCasicNumber(args[2]).num);
+        const nIdx = Math.trunc(toCasicNum(args[2]));
         if (nIdx >= 1 && nIdx <= filteredParts.length) return filteredParts[nIdx - 1];
         if (nIdx >= 1 && nIdx <= rawParts.length) return rawParts[nIdx - 1];
         return "";
@@ -845,7 +877,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     if (funcNameLower === 'rep') {
         if (args.length === 0) return "";
         const s1 = toDisplayString(args[0]);
-        const n = args.length >= 2 ? Math.max(0, Math.trunc(parseCasicNumber(args[1]).num)) : 0;
+        const n = args.length >= 2 ? Math.max(0, Math.trunc(toCasicNum(args[1]))) : 0;
         return s1.repeat(n);
     }
     if (funcNameLower === 'trim') {
@@ -935,9 +967,9 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     }
     if (funcNameLower === 'grid') {
         if (args.length < 2) return [];
-        const fillVal = args[0];
+        const fillVal = toVarStorage(args[0]);
         const dims = args.slice(1).map(function(d) {
-            return Math.max(0, Math.trunc(parseCasicNumber(d).num));
+            return Math.max(0, Math.trunc(toCasicNum(d)));
         });
         function makeGrid(depth) {
             const len = dims[depth];
@@ -967,23 +999,12 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         if (args.length === 0) return [];
         const target = resolveArgAsCollectionOrValue(argResults[0]);
         if (!Array.isArray(target)) return [target];
-        const out = [];
-        for (let i = 0; i < target.length; i++) {
-            let exists = false;
-            for (let j = 0; j < out.length; j++) {
-                if (areCasicValuesEqual(out[j], target[i])) {
-                    exists = true;
-                    break;
-                }
-            }
-            if (!exists) out.push(target[i]);
-        }
-        return out;
+        return deduplicateCasicArrayFast(target);
     }
     if (funcNameLower === 'bs') {
-        if (args.length < 2) return "0";
+        if (args.length < 2) return 0;
         const target = resolveArgAsCollectionOrValue(argResults[0]);
-        if (!Array.isArray(target)) return "0";
+        if (!Array.isArray(target)) return 0;
         const x = args[1];
         const opStr = args.length >= 3 ? toDisplayString(args[2]) : '>=';
         return executeBinarySearchFunction(target, x, opStr);
@@ -991,10 +1012,10 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
 
     // 9. 辞書・JSON・描画/音声初期辞書の関数
     if (funcNameLower === 'has') {
-        if (args.length < 2) return "0";
+        if (args.length < 2) return 0;
         const dictObj = resolveArgAsDict(argResults[0]);
         const keyStr = toDisplayString(args[1]);
-        return Object.prototype.hasOwnProperty.call(dictObj, keyStr) ? "1" : "0";
+        return Object.prototype.hasOwnProperty.call(dictObj, keyStr) ? 1 : 0;
     }
     if (funcNameLower === 'keys') {
         if (args.length === 0) {
@@ -1010,51 +1031,51 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     }
     if (funcNameLower === 'g_shape') {
         return {
-            "x": "0", "y": "0", "w": "60", "h": "60",
-            "color": "#000000", "r": "0", "rot": "0",
-            "fill": "1", "frame": "5", "alpha": "1"
+            "x": 0, "y": 0, "w": 60, "h": 60,
+            "color": "#000000", "r": 0, "rot": 0,
+            "fill": 1, "frame": 5, "alpha": 1
         };
     }
     if (funcNameLower === 'g_image') {
         return {
-            "x": "0", "y": "0", "w": "", "h": "",
-            "rot": "0", "cx": "", "cy": "",
-            "flipx": "0", "flipy": "0", "alpha": "1",
-            "clip": "", "hue": "0"
+            "x": 0, "y": 0, "w": "", "h": "",
+            "rot": 0, "cx": "", "cy": "",
+            "flipx": 0, "flipy": 0, "alpha": 1,
+            "clip": "", "hue": 0
         };
     }
     if (funcNameLower === 'g_text') {
         return {
-            "x": "0", "y": "0", "w": "300", "h": "",
-            "rot": "0", "color": "#000000", "font": "",
-            "size": "30", "align": "left", "valign": "up", "alpha": "1"
+            "x": 0, "y": 0, "w": 300, "h": "",
+            "rot": 0, "color": "#000000", "font": "",
+            "size": 30, "align": "left", "valign": "up", "alpha": 1
         };
     }
     if (funcNameLower === 'a_sound') {
         return {
-            "vol": "1", "loop": "0", "pitch": "1",
-            "pan": "0", "start": "0", "end": ""
+            "vol": 1, "loop": 0, "pitch": 1,
+            "pan": 0, "start": 0, "end": ""
         };
     }
 
     // 10. 物理的入力の関数 (AutoHotkey v2 準拠)
     if (funcNameLower === 'key') {
-        if (args.length < 1) return "0";
-        return isAhkKeyMatchedInSet(keyInputState.current, toDisplayString(args[0])) ? "1" : "0";
+        if (args.length < 1) return 0;
+        return isAhkKeyMatchedInSet(keyInputState.current, toDisplayString(args[0])) ? 1 : 0;
     }
     if (funcNameLower === 'key_down') {
-        if (args.length < 1) return "0";
-        return isAhkKeyMatchedInSet(keyInputState.pressedSinceLastTick, toDisplayString(args[0])) ? "1" : "0";
+        if (args.length < 1) return 0;
+        return isAhkKeyMatchedInSet(keyInputState.pressedSinceLastTick, toDisplayString(args[0])) ? 1 : 0;
     }
     if (funcNameLower === 'key_up') {
-        if (args.length < 1) return "0";
-        return isAhkKeyMatchedInSet(keyInputState.releasedSinceLastTick, toDisplayString(args[0])) ? "1" : "0";
+        if (args.length < 1) return 0;
+        return isAhkKeyMatchedInSet(keyInputState.releasedSinceLastTick, toDisplayString(args[0])) ? 1 : 0;
     }
 
     // 11. その他の関数 (g_color, fps, tps, load, prev, changed)
     if (funcNameLower === 'g_color') {
-        const x = (args.length >= 1 && cleanText(args[0]) !== '') ? parseCasicNumber(args[0]).num : 0;
-        const y = (args.length >= 2 && cleanText(args[1]) !== '') ? parseCasicNumber(args[1]).num : 0;
+        const x = (args.length >= 1 && cleanText(args[0]) !== '') ? toCasicNum(args[0]) : 0;
+        const y = (args.length >= 2 && cleanText(args[1]) !== '') ? toCasicNum(args[1]) : 0;
         if (typeof casicCanvas !== 'undefined') {
             return casicCanvas.getPixelColorHex(x, y);
         }
@@ -1064,19 +1085,19 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         const now = performance.now();
         if (state.lastFrameTime === null) {
             state.lastFrameTime = now;
-            return "0";
+            return 0;
         }
         const diff = now - state.lastFrameTime;
-        if (diff <= 0) return "0";
+        if (diff <= 0) return 0;
         return formatCleanMathResult(1000 / diff);
     }
     if (funcNameLower === 'tps') {
         const now = performance.now();
         if (state.lastTickTime === null) {
-            return "0";
+            return 0;
         }
         const diff = now - state.lastTickTime;
-        if (diff <= 0) return "0";
+        if (diff <= 0) return 0;
         return formatCleanMathResult(1000 / diff);
     }
     if (funcNameLower === 'load') {
@@ -1090,7 +1111,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     }
     if (funcNameLower === 'changed') {
         const info = resolveWatchedVarEntry(argResults[0], 'changed');
-        return areCasicValuesEqual(info.prevVal, info.curVal) ? "0" : "1";
+        return areCasicValuesEqual(info.prevVal, info.curVal) ? 0 : 1;
     }
 
     // ユーザー定義関数の呼び出し

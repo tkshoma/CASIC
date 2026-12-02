@@ -61,17 +61,17 @@ function parseRangeOrIndexSpec(specStr, defaultN1, defaultN2) {
     const s = cleanText(specStr);
     if (s.indexOf(':') !== -1) {
         const parts = s.split(':');
-        const n1 = cleanText(parts[0]) !== '' ? Math.trunc(parseCasicNumber(evaluateExpression(parts[0])).num) : defaultN1;
-        const n2 = cleanText(parts[1]) !== '' ? Math.trunc(parseCasicNumber(evaluateExpression(parts[1])).num) : defaultN2;
+        const n1 = cleanText(parts[0]) !== '' ? Math.trunc(toCasicNum(evaluateExpression(parts[0]))) : defaultN1;
+        const n2 = cleanText(parts[1]) !== '' ? Math.trunc(toCasicNum(evaluateExpression(parts[1]))) : defaultN2;
         return { isSpecified: true, isRange: true, n: n1, n1: n1, n2: n2 };
     }
     const commaParts = splitTopLevelComma(s);
     if (commaParts.length >= 2) {
-        const n1 = cleanText(commaParts[0]) !== '' ? Math.trunc(parseCasicNumber(evaluateExpression(commaParts[0])).num) : defaultN1;
-        const n2 = cleanText(commaParts[1]) !== '' ? Math.trunc(parseCasicNumber(evaluateExpression(commaParts[1])).num) : defaultN2;
+        const n1 = cleanText(commaParts[0]) !== '' ? Math.trunc(toCasicNum(evaluateExpression(commaParts[0]))) : defaultN1;
+        const n2 = cleanText(commaParts[1]) !== '' ? Math.trunc(toCasicNum(evaluateExpression(commaParts[1]))) : defaultN2;
         return { isSpecified: true, isRange: true, n: n1, n1: n1, n2: n2 };
     }
-    const n = Math.trunc(parseCasicNumber(evaluateExpression(s)).num);
+    const n = Math.trunc(toCasicNum(evaluateExpression(s)));
     return { isSpecified: true, isRange: false, n: n, n1: n, n2: n };
 }
 
@@ -203,27 +203,27 @@ function tryExecuteBracketAssignment(trimmed) {
 
         if (op === '=') {
             const val = rhsRaw === '' ? "" : evaluateExpression(rhsRaw);
-            dictObj[keyVal] = Array.isArray(val) ? formatArrayAsCasicString(val) : toDisplayString(val);
+            dictObj[keyVal] = Array.isArray(val) ? formatArrayAsCasicString(val) : toVarStorage(val);
         } else if (op === '+=') {
-            const rhsVal = rhsRaw === '' ? "1" : evaluateExpression(rhsRaw);
+            const rhsVal = rhsRaw === '' ? 1 : evaluateExpression(rhsRaw);
             dictObj[keyVal] = applyNumericBinaryOp(oldVal, rhsVal, '+');
         } else if (op === '-=') {
-            const rhsVal = rhsRaw === '' ? "1" : evaluateExpression(rhsRaw);
+            const rhsVal = rhsRaw === '' ? 1 : evaluateExpression(rhsRaw);
             dictObj[keyVal] = applyNumericBinaryOp(oldVal, rhsVal, '-');
         } else if (op === '&=') {
             const rhsVal = rhsRaw === '' ? "" : evaluateExpression(rhsRaw);
             dictObj[keyVal] = toDisplayString(oldVal) + toDisplayString(rhsVal);
         } else if (op === '*=') {
-            const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+            const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
             dictObj[keyVal] = applyNumericBinaryOp(oldVal, rhsVal, '*');
         } else if (op === '/=') {
-            const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+            const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
             dictObj[keyVal] = applyNumericBinaryOp(oldVal, rhsVal, '/');
         } else if (op === '/.=') {
-            const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+            const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
             dictObj[keyVal] = applyNumericBinaryOp(oldVal, rhsVal, '/.');
         } else if (op === '%=') {
-            const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+            const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
             dictObj[keyVal] = applyNumericBinaryOp(oldVal, rhsVal, '%');
         }
         setDict(targetName, dictObj);
@@ -243,7 +243,7 @@ function tryExecuteBracketAssignment(trimmed) {
         if (op === '+=') {
             const currentArr = cloneArrayDeep(getArray(targetName));
             const val = rhsRaw === '' ? "" : evaluateExpression(rhsRaw);
-            currentArr.push(Array.isArray(val) ? cloneArrayDeep(val) : String(val));
+            currentArr.push(Array.isArray(val) ? cloneArrayDeep(val) : toVarStorage(val));
             setArray(targetName, currentArr);
             return { executed: true };
         }
@@ -289,31 +289,31 @@ function tryExecuteBracketAssignment(trimmed) {
         cur.push("");
     }
 
-    const oldVal = Array.isArray(cur[lastIdx - 1]) ? formatArrayAsCasicString(cur[lastIdx - 1]) : String(cur[lastIdx - 1]);
+    const oldVal = Array.isArray(cur[lastIdx - 1]) ? formatArrayAsCasicString(cur[lastIdx - 1]) : cur[lastIdx - 1];
 
     if (op === '=') {
         const val = rhsRaw === '' ? "" : evaluateExpression(rhsRaw);
-        cur[lastIdx - 1] = Array.isArray(val) ? cloneArrayDeep(val) : String(val);
+        cur[lastIdx - 1] = Array.isArray(val) ? cloneArrayDeep(val) : toVarStorage(val);
     } else if (op === '+=') {
-        const rhsVal = rhsRaw === '' ? "1" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 1 : evaluateExpression(rhsRaw);
         cur[lastIdx - 1] = applyNumericBinaryOp(oldVal, rhsVal, '+');
     } else if (op === '-=') {
-        const rhsVal = rhsRaw === '' ? "1" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 1 : evaluateExpression(rhsRaw);
         cur[lastIdx - 1] = applyNumericBinaryOp(oldVal, rhsVal, '-');
     } else if (op === '&=') {
         const rhsVal = rhsRaw === '' ? "" : evaluateExpression(rhsRaw);
         cur[lastIdx - 1] = toDisplayString(oldVal) + toDisplayString(rhsVal);
     } else if (op === '*=') {
-        const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
         cur[lastIdx - 1] = applyNumericBinaryOp(oldVal, rhsVal, '*');
     } else if (op === '/=') {
-        const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
         cur[lastIdx - 1] = applyNumericBinaryOp(oldVal, rhsVal, '/');
     } else if (op === '/.=') {
-        const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
         cur[lastIdx - 1] = applyNumericBinaryOp(oldVal, rhsVal, '/.');
     } else if (op === '%=') {
-        const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
         cur[lastIdx - 1] = applyNumericBinaryOp(oldVal, rhsVal, '%');
     }
 
@@ -345,25 +345,19 @@ function tryExecuteVariableAssignment(trimmed) {
 
     if (op === '=') {
         const val = rhsRaw === '' ? "" : evaluateExpression(rhsRaw);
-        if (Array.isArray(val)) {
-            setVar(varName, formatArrayAsCasicString(val));
-        } else if (isPlainDictObject(val)) {
-            setVar(varName, formatDictAsJsonString(val));
-        } else {
-            setVar(varName, String(val));
-        }
+        setVar(varName, val);
         return { executed: true };
     }
 
     if (op === '+=') {
-        const rhsVal = rhsRaw === '' ? "1" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 1 : evaluateExpression(rhsRaw);
         const nextVal = applyNumericBinaryOp(currentVal, rhsVal, '+');
         setVar(varName, nextVal);
         return { executed: true };
     }
 
     if (op === '-=') {
-        const rhsVal = rhsRaw === '' ? "1" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 1 : evaluateExpression(rhsRaw);
         const nextVal = applyNumericBinaryOp(currentVal, rhsVal, '-');
         setVar(varName, nextVal);
         return { executed: true };
@@ -376,28 +370,28 @@ function tryExecuteVariableAssignment(trimmed) {
     }
 
     if (op === '*=') {
-        const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
         const nextVal = applyNumericBinaryOp(currentVal, rhsVal, '*');
         setVar(varName, nextVal);
         return { executed: true };
     }
 
     if (op === '/=') {
-        const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
         const nextVal = applyNumericBinaryOp(currentVal, rhsVal, '/');
         setVar(varName, nextVal);
         return { executed: true };
     }
 
     if (op === '/.=') {
-        const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
         const nextVal = applyNumericBinaryOp(currentVal, rhsVal, '/.');
         setVar(varName, nextVal);
         return { executed: true };
     }
 
     if (op === '%=') {
-        const rhsVal = rhsRaw === '' ? "0" : evaluateExpression(rhsRaw);
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
         const nextVal = applyNumericBinaryOp(currentVal, rhsVal, '%');
         setVar(varName, nextVal);
         return { executed: true };
@@ -420,14 +414,14 @@ function executeSortOrRevCommand(cmdLower, restRaw) {
     const firstTarget = cleanText(targetArgs[0]);
 
     if (cmdLower === 'rev') {
-        const isArrayTarget = firstTarget.endsWith('[]') || (hasArray(firstTarget) && !Object.prototype.hasOwnProperty.call(state.vars, firstTarget.toLowerCase()));
+        const isArrayTarget = firstTarget.endsWith('[]') || (hasArray(firstTarget) && !Object.prototype.hasOwnProperty.call(state.vars, toCasicKey(firstTarget)));
         if (isArrayTarget) {
             const arr = cloneArrayDeep(getArray(firstTarget));
             arr.reverse();
             setArray(firstTarget, arr);
         } else {
             const str = toDisplayString(getVar(firstTarget));
-            const reversed = Array.from(str).reverse().join('');
+            const reversed = (hasSurrogatePair(str) ? Array.from(str) : str.split('')).reverse().join('');
             setVar(firstTarget, reversed);
         }
         return;
@@ -435,7 +429,7 @@ function executeSortOrRevCommand(cmdLower, restRaw) {
 
     let nLimit = Infinity;
     if (parsed.optStr !== null && parsed.optStr !== '') {
-        nLimit = Math.max(0, Math.trunc(parseCasicNumber(evaluateExpression(parsed.optStr)).num));
+        nLimit = Math.max(0, Math.trunc(toCasicNum(evaluateExpression(parsed.optStr))));
     }
 
     if (targetArgs.length >= 2) {
@@ -466,7 +460,7 @@ function executeSortOrRevCommand(cmdLower, restRaw) {
         return;
     }
 
-    const isArrayTarget = firstTarget.endsWith('[]') || (hasArray(firstTarget) && !Object.prototype.hasOwnProperty.call(state.vars, firstTarget.toLowerCase()));
+    const isArrayTarget = firstTarget.endsWith('[]') || (hasArray(firstTarget) && !Object.prototype.hasOwnProperty.call(state.vars, toCasicKey(firstTarget)));
 
     if (isArrayTarget) {
         const arr = cloneArrayDeep(getArray(firstTarget));
@@ -480,7 +474,8 @@ function executeSortOrRevCommand(cmdLower, restRaw) {
         }
         setArray(firstTarget, head.concat(tail));
     } else {
-        const chars = Array.from(toDisplayString(getVar(firstTarget)));
+        const str = toDisplayString(getVar(firstTarget));
+        const chars = hasSurrogatePair(str) ? Array.from(str) : str.split('');
         const count = Math.min(chars.length, nLimit);
         const head = chars.slice(0, count).sort();
         const tail = chars.slice(count);
@@ -507,7 +502,7 @@ function executePushInsAddCommand(cmdLower, restRaw) {
         if (args.length === 3) {
             const kStr = toDisplayString(evaluateExpression(args[1]));
             const vVal = evaluateExpression(args[2]);
-            dictObj[kStr] = Array.isArray(vVal) ? formatArrayAsCasicString(vVal) : toDisplayString(vVal);
+            dictObj[kStr] = Array.isArray(vVal) ? formatArrayAsCasicString(vVal) : toVarStorage(vVal);
             setDict(dictName, dictObj);
             return;
         }
@@ -554,13 +549,13 @@ function executePushInsAddCommand(cmdLower, restRaw) {
 
     const arr = cloneArrayDeep(getArray(arrName));
     const valToInsert = args.length >= 2 ? evaluateExpression(args[1]) : "";
-    const formattedVal = Array.isArray(valToInsert) ? cloneArrayDeep(valToInsert) : String(valToInsert);
+    const formattedVal = Array.isArray(valToInsert) ? cloneArrayDeep(valToInsert) : toVarStorage(valToInsert);
 
     let nPos = arr.length + 1;
     if (parsed.optStr !== null && parsed.optStr !== '') {
-        nPos = Math.trunc(parseCasicNumber(evaluateExpression(parsed.optStr)).num);
+        nPos = Math.trunc(toCasicNum(evaluateExpression(parsed.optStr)));
     } else if (targetSpec.bracketInside !== null && targetSpec.bracketInside !== '') {
-        nPos = Math.trunc(parseCasicNumber(evaluateExpression(targetSpec.bracketInside)).num);
+        nPos = Math.trunc(toCasicNum(evaluateExpression(targetSpec.bracketInside)));
     }
 
     if (nPos < 1) {
@@ -602,14 +597,14 @@ function executeReplaceCommand(restRaw) {
         while (arr.length < nPos) {
             arr.push("");
         }
-        arr[nPos - 1] = Array.isArray(newVal) ? cloneArrayDeep(newVal) : String(newVal);
+        arr[nPos - 1] = Array.isArray(newVal) ? cloneArrayDeep(newVal) : toVarStorage(newVal);
         setArray(targetName, arr);
         return;
     }
 
     const hasOptionRange = (rawRangeStr !== null && rawRangeStr !== undefined && cleanText(rawRangeStr) !== '');
     const isArrayMode = targetSpec.hasExplicitBrackets || hasOptionRange ||
-        (hasArray(targetName) && !Object.prototype.hasOwnProperty.call(state.vars, targetName.toLowerCase()));
+        (hasArray(targetName) && !Object.prototype.hasOwnProperty.call(state.vars, toCasicKey(targetName)));
 
     const s1 = evaluateExpression(args[1]);
     const s2 = evaluateExpression(args[2]);
@@ -625,7 +620,7 @@ function executeReplaceCommand(restRaw) {
     const rangeInfo = parseRangeOrIndexSpec(rawRangeStr, 1, arr.length);
     const n1 = Math.max(1, rangeInfo.isRange ? rangeInfo.n1 : (rangeInfo.isSpecified ? rangeInfo.n : 1));
     const n2 = Math.min(arr.length, rangeInfo.isRange ? rangeInfo.n2 : (rangeInfo.isSpecified ? rangeInfo.n : arr.length));
-    const formattedS2 = Array.isArray(s2) ? cloneArrayDeep(s2) : String(s2);
+    const formattedS2 = Array.isArray(s2) ? cloneArrayDeep(s2) : toVarStorage(s2);
 
     for (let idx = n1; idx <= n2; idx++) {
         if (areCasicValuesEqual(arr[idx - 1], s1)) {
@@ -650,7 +645,7 @@ function executeWatchCommand(restRaw) {
         if (!isValidVarIdentifier(vName)) {
             throw new Error('watch命令の変数名が正しくありません: ' + vName);
         }
-        const key = vName.toLowerCase();
+        const key = toCasicKey(vName);
         if (enable) {
             state.watchedVars[key] = { prevVal: getVar(key) };
         } else {
@@ -765,18 +760,7 @@ function executeClearOrUniqCommand(cmdLower, restRaw) {
     }
     if (cmdLower === 'uniq') {
         const arr = getArray(arrName);
-        const uniqueArr = [];
-        for (let i = 0; i < arr.length; i++) {
-            let exists = false;
-            for (let j = 0; j < uniqueArr.length; j++) {
-                if (areCasicValuesEqual(uniqueArr[j], arr[i])) {
-                    exists = true;
-                    break;
-                }
-            }
-            if (!exists) uniqueArr.push(arr[i]);
-        }
-        setArray(arrName, uniqueArr);
+        setArray(arrName, deduplicateCasicArrayFast(arr));
     }
 }
 
@@ -821,8 +805,7 @@ function executeSeedCommand(restRaw) {
         return;
     }
     const val = evaluateExpression(trimmed);
-    const parsed = parseCasicNumber(val);
-    state.rngSeed = Math.trunc(parsed.num) | 0;
+    state.rngSeed = Math.trunc(toCasicNum(val)) | 0;
 }
 
 function executeJsCommand(restRaw) {
@@ -972,7 +955,7 @@ function executeInCommand(restRaw) {
             let maxCount = Infinity;
             if (spec.bracketInside !== null && spec.bracketInside !== '') {
                 const nVal = evaluateExpression(spec.bracketInside);
-                maxCount = Math.max(0, Math.trunc(parseCasicNumber(nVal).num));
+                maxCount = Math.max(0, Math.trunc(toCasicNum(nVal)));
             }
             arrTargets.push({
                 name: spec.name,
@@ -1028,7 +1011,7 @@ function executeInCommand(restRaw) {
                 eofReached = true;
                 break;
             }
-            workingArrays[target.key].push(String(tokRes.token));
+            workingArrays[target.key].push(toVarStorage(String(tokRes.token)));
             target.addedCount++;
         }
 
@@ -1052,7 +1035,7 @@ function executeCharinCommand(restRaw) {
     let nChars = 1;
     if (parsed.optStr !== null && parsed.optStr !== '') {
         const nVal = evaluateExpression(parsed.optStr);
-        nChars = Math.max(0, Math.trunc(parseCasicNumber(nVal).num));
+        nChars = Math.max(0, Math.trunc(toCasicNum(nVal)));
     }
 
     const str = readInputChars(nChars, true);
@@ -1086,7 +1069,7 @@ function executeFileinCommand(restRaw) {
     if (typeof getImportedText === 'function') {
         content = getImportedText(filename);
     }
-    state.customInputText = String(content).split('\r\n').join('\n');
+    state.customInputText = stripZeroWidthChars(content).split('\r\n').join('\n');
     state.inputPtr = 0;
 }
 
@@ -1162,10 +1145,10 @@ function executeOutputCommand(cmdLower, restRaw) {
 }
 
 // ==========================================
-// 5. 描画・音声命令（g_*, a_*）の実行
+// 5. 描画・音声命令（g_*, a_*）の実行（マス中心座標系 (x+0.5, H-0.5-y) 準拠）
 // ==========================================
 
-const activeAudios = {};
+const activeAudios = { _list: [] };
 
 function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
     if (cmdLower.startsWith('g_') && typeof casicCanvas !== 'undefined') {
@@ -1187,7 +1170,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
 
     function num(expr, def) {
         if (expr === undefined || expr === null || cleanText(expr) === '') return def;
-        return parseCasicNumber(evaluateExpression(expr)).num;
+        return toCasicNum(evaluateExpression(expr));
     }
     
     function str(expr, def) {
@@ -1220,9 +1203,9 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         if (args.length === 1) {
             const v = evaluateExpression(args[0]);
             if (Array.isArray(v)) {
-                coords = coerceToArray(v).map(val => parseCasicNumber(val).num);
+                coords = coerceToArray(v).map(val => toCasicNum(val));
             } else {
-                coords = [parseCasicNumber(v).num];
+                coords = [toCasicNum(v)];
             }
         } else {
             coords = args.map(a => num(a, 0));
@@ -1231,20 +1214,18 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
 
         if (coords.length < 4) return;
 
-        offCtx.save();
-        offCtx.lineWidth = w;
-        offCtx.strokeStyle = c;
-        if (b) {
-            offCtx.lineCap = 'round';
-            offCtx.lineJoin = 'round';
-        }
-        offCtx.beginPath();
-        offCtx.moveTo(coords[0], casicCanvas.transformY(coords[1]));
-        for (let i = 2; i + 1 < coords.length; i += 2) {
-            offCtx.lineTo(coords[i], casicCanvas.transformY(coords[i+1]));
-        }
-        offCtx.stroke();
-        offCtx.restore();
+        casicCanvas.drawSharp(1, function(targetCtx) {
+            targetCtx.lineWidth = w;
+            targetCtx.strokeStyle = c;
+            targetCtx.lineCap = b ? 'round' : 'square';
+            targetCtx.lineJoin = b ? 'round' : 'miter';
+            targetCtx.beginPath();
+            targetCtx.moveTo(casicCanvas.transformX(coords[0]), casicCanvas.transformY(coords[1]));
+            for (let i = 2; i + 1 < coords.length; i += 2) {
+                targetCtx.lineTo(casicCanvas.transformX(coords[i]), casicCanvas.transformY(coords[i + 1]));
+            }
+            targetCtx.stroke();
+        });
         return;
     }
 
@@ -1259,45 +1240,44 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         let coords = [];
         if (args.length === 1) {
             const v = evaluateExpression(args[0]);
-            coords = coerceToArray(v).flat(Infinity).map(val => parseCasicNumber(val).num);
+            coords = coerceToArray(v).flat(Infinity).map(val => toCasicNum(val));
         } else {
             coords = args.map(a => num(a, 0)).flat(Infinity);
         }
 
         if (coords.length < 6) return;
 
-        offCtx.save();
-        offCtx.globalAlpha = alpha;
-        if (fill) {
-            offCtx.fillStyle = color;
-        } else {
-            offCtx.strokeStyle = color;
-            offCtx.lineWidth = frame;
-        }
-        if (r > 0) {
-            offCtx.lineJoin = 'round';
-        }
+        casicCanvas.drawSharp(alpha, function(targetCtx) {
+            if (fill) {
+                targetCtx.fillStyle = color;
+            } else {
+                targetCtx.strokeStyle = color;
+                targetCtx.lineWidth = frame;
+            }
+            if (r > 0) {
+                targetCtx.lineJoin = 'round';
+            }
 
-        offCtx.beginPath();
-        offCtx.moveTo(coords[0], casicCanvas.transformY(coords[1]));
-        for (let i = 2; i + 1 < coords.length; i += 2) {
-            offCtx.lineTo(coords[i], casicCanvas.transformY(coords[i+1]));
-        }
-        offCtx.closePath();
+            targetCtx.beginPath();
+            targetCtx.moveTo(casicCanvas.transformX(coords[0]), casicCanvas.transformY(coords[1]));
+            for (let i = 2; i + 1 < coords.length; i += 2) {
+                targetCtx.lineTo(casicCanvas.transformX(coords[i]), casicCanvas.transformY(coords[i + 1]));
+            }
+            targetCtx.closePath();
 
-        if (fill) offCtx.fill();
-        else offCtx.stroke();
-        offCtx.restore();
+            if (fill) targetCtx.fill();
+            else targetCtx.stroke();
+        });
         return;
     }
 
     if (cmdLower === 'g_rect') {
         if (args.length >= 3) {
             const c = str(args[0], "#000000");
-            const x1 = num(args[1], 0);
-            const y1 = num(args[2], 0);
-            const x2 = num(args[3], x1);
-            const y2 = num(args[4], y1);
+            const x1 = Math.trunc(num(args[1], 0));
+            const y1 = Math.trunc(num(args[2], 0));
+            const x2 = Math.trunc(num(args[3], x1));
+            const y2 = Math.trunc(num(args[4], y1));
 
             const left = Math.min(x1, x2);
             const right = Math.max(x1, x2);
@@ -1334,27 +1314,26 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         const fill = d['fill'] !== undefined ? isCasicTruthy(d['fill']) : true;
         const frame = Number(d['frame']) || 1;
 
-        offCtx.save();
-        offCtx.globalAlpha = alpha;
-        offCtx.translate(x, casicCanvas.transformY(y));
-        offCtx.rotate(rot * Math.PI / 180);
-        
-        if (fill) offCtx.fillStyle = color;
-        else {
-            offCtx.strokeStyle = color;
-            offCtx.lineWidth = frame;
-        }
+        casicCanvas.drawSharp(alpha, function(targetCtx) {
+            targetCtx.translate(casicCanvas.transformX(x), casicCanvas.transformY(y));
+            targetCtx.rotate(rot * Math.PI / 180);
+            
+            if (fill) targetCtx.fillStyle = color;
+            else {
+                targetCtx.strokeStyle = color;
+                targetCtx.lineWidth = frame;
+            }
 
-        if (r > 0 && typeof offCtx.roundRect === 'function') {
-            offCtx.beginPath();
-            offCtx.roundRect(-w/2, -h/2, w, h, r);
-            if (fill) offCtx.fill();
-            else offCtx.stroke();
-        } else {
-            if (fill) offCtx.fillRect(-w/2, -h/2, w, h);
-            else offCtx.strokeRect(-w/2, -h/2, w, h);
-        }
-        offCtx.restore();
+            if (r > 0 && typeof targetCtx.roundRect === 'function') {
+                targetCtx.beginPath();
+                targetCtx.roundRect(-w / 2, -h / 2, w, h, r);
+                if (fill) targetCtx.fill();
+                else targetCtx.stroke();
+            } else {
+                if (fill) targetCtx.fillRect(-w / 2, -h / 2, w, h);
+                else targetCtx.strokeRect(-w / 2, -h / 2, w, h);
+            }
+        });
         return;
     }
 
@@ -1396,23 +1375,22 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         const frame = Number(d['frame']) || 1;
         const rot = Number(d['rot']) || 0;
 
-        offCtx.save();
-        offCtx.globalAlpha = alpha;
-        offCtx.translate(x, casicCanvas.transformY(y));
-        offCtx.rotate(rot * Math.PI / 180);
+        casicCanvas.drawSharp(alpha, function(targetCtx) {
+            targetCtx.translate(casicCanvas.transformX(x), casicCanvas.transformY(y));
+            targetCtx.rotate(rot * Math.PI / 180);
 
-        offCtx.beginPath();
-        offCtx.ellipse(0, 0, w/2, h/2, 0, 0, 2 * Math.PI);
-        
-        if (fill) {
-            offCtx.fillStyle = color;
-            offCtx.fill();
-        } else {
-            offCtx.strokeStyle = color;
-            offCtx.lineWidth = frame;
-            offCtx.stroke();
-        }
-        offCtx.restore();
+            targetCtx.beginPath();
+            targetCtx.ellipse(0, 0, w / 2, h / 2, 0, 0, 2 * Math.PI);
+            
+            if (fill) {
+                targetCtx.fillStyle = color;
+                targetCtx.fill();
+            } else {
+                targetCtx.strokeStyle = color;
+                targetCtx.lineWidth = frame;
+                targetCtx.stroke();
+            }
+        });
         return;
     }
 
@@ -1451,12 +1429,13 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         const hue = Number(d['hue']) || 0;
 
         offCtx.save();
+        offCtx.imageSmoothingEnabled = casicCanvas.isSmooth();
         offCtx.globalAlpha = alpha;
         if (hue !== 0) {
             offCtx.filter = `hue-rotate(${hue}deg)`;
         }
 
-        offCtx.translate(x, casicCanvas.transformY(y));
+        offCtx.translate(casicCanvas.transformX(x), casicCanvas.transformY(y));
         offCtx.rotate(rot * Math.PI / 180);
         offCtx.scale(flipx ? -1 : 1, flipy ? -1 : 1);
         offCtx.drawImage(img, clipX, clipY, clipW, clipH, -cx, -(h - cy), w, h);
@@ -1488,60 +1467,58 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         if (valignStr === 'middle' || valignStr === 'center') vAlign = 'middle';
         if (valignStr === 'down') vAlign = 'bottom';
 
-        offCtx.save();
-        offCtx.globalAlpha = alpha;
-        offCtx.font = `${size}px ${font}`;
-        offCtx.fillStyle = color;
-        offCtx.textAlign = hAlign;
-        offCtx.textBaseline = vAlign;
+        casicCanvas.drawSharp(alpha, function(targetCtx) {
+            targetCtx.font = `${size}px ${font}`;
+            targetCtx.fillStyle = color;
+            targetCtx.textAlign = hAlign;
+            targetCtx.textBaseline = vAlign;
 
-        offCtx.translate(x, casicCanvas.transformY(y));
-        offCtx.rotate(rot * Math.PI / 180);
-        
-        const wLimit = d['w'] !== undefined && d['w'] !== '' && d['w'] !== '∞' ? Number(d['w']) : Infinity;
-        const lineH = d['h'] !== undefined && d['h'] !== '' ? Number(d['h']) : size * 1.3;
+            targetCtx.translate(x, casicCanvas.getHeight() - y);
+            targetCtx.rotate(rot * Math.PI / 180);
+            
+            const wLimit = d['w'] !== undefined && d['w'] !== '' && d['w'] !== '∞' ? Number(d['w']) : Infinity;
+            const lineH = d['h'] !== undefined && d['h'] !== '' ? Number(d['h']) : size * 1.3;
 
-        const lines = text.split('\n');
-        const drawLines = [];
-        for (let i = 0; i < lines.length; i++) {
-            if (wLimit === Infinity) {
-                drawLines.push(lines[i]);
-            } else {
-                let currentLine = '';
-                for (let j = 0; j < lines[i].length; j++) {
-                    const testLine = currentLine + lines[i][j];
-                    const metrics = offCtx.measureText(testLine);
-                    if (metrics.width > wLimit && j > 0) {
-                        drawLines.push(currentLine);
-                        currentLine = lines[i][j];
-                    } else {
-                        currentLine = testLine;
+            const lines = text.split('\n');
+            const drawLines = [];
+            for (let i = 0; i < lines.length; i++) {
+                if (wLimit === Infinity) {
+                    drawLines.push(lines[i]);
+                } else {
+                    let currentLine = '';
+                    for (let j = 0; j < lines[i].length; j++) {
+                        const testLine = currentLine + lines[i][j];
+                        const metrics = targetCtx.measureText(testLine);
+                        if (metrics.width > wLimit && j > 0) {
+                            drawLines.push(currentLine);
+                            currentLine = lines[i][j];
+                        } else {
+                            currentLine = testLine;
+                        }
                     }
+                    drawLines.push(currentLine);
                 }
-                drawLines.push(currentLine);
             }
-        }
 
-        let currentY = 0;
-        if (vAlign === 'middle') {
-            currentY = - (drawLines.length - 1) * lineH / 2;
-        } else if (vAlign === 'bottom') {
-            currentY = - (drawLines.length - 1) * lineH;
-        }
+            let currentY = 0;
+            if (vAlign === 'middle') {
+                currentY = -(drawLines.length - 1) * lineH / 2;
+            } else if (vAlign === 'bottom') {
+                currentY = -(drawLines.length - 1) * lineH;
+            }
 
-        for (let i = 0; i < drawLines.length; i++) {
-            offCtx.fillText(drawLines[i], 0, currentY);
-            currentY += lineH;
-        }
-
-        offCtx.restore();
+            for (let i = 0; i < drawLines.length; i++) {
+                targetCtx.fillText(drawLines[i], 0, currentY);
+                currentY += lineH;
+            }
+        });
         return;
     }
 
     if (cmdLower === 'a_play') {
         const d = getOptDict();
         const s1 = str(args[0], "");
-        const s2 = args.length > 1 ? str(args[1], "") : s1;
+        const s2 = args.length > 1 ? str(args[1], "") : "";
 
         const audioAsset = typeof getImportedAudio === 'function' ? getImportedAudio(s1) : null;
         if (!audioAsset || !audioAsset.url) {
@@ -1575,20 +1552,32 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         }
 
         audio.play().catch(e => console.warn("Audio play failed", e));
-        activeAudios[s2] = audio;
+        if (!Array.isArray(activeAudios._list)) activeAudios._list = [];
+        activeAudios._list.push({
+            audio: audio,
+            file: (audioAsset.key || s1).toLowerCase(),
+            rawFile: cleanText(s1).toLowerCase(),
+            tag: s2
+        });
         return;
     }
 
     if (cmdLower === 'a_stop') {
-        const s = str(args[0], "");
+        const s = cleanText(str(args[0], ""));
+        if (!Array.isArray(activeAudios._list)) activeAudios._list = [];
         if (s === '') {
-            for (const k in activeAudios) {
-                activeAudios[k].pause();
+            for (let i = 0; i < activeAudios._list.length; i++) {
+                activeAudios._list[i].audio.pause();
             }
+            activeAudios._list = [];
         } else {
-            if (activeAudios[s]) {
-                activeAudios[s].pause();
-            }
+            const isExt = /\.(wav|mp3|ogg|m4a|aac|flac|opus|webm)$/i.test(s);
+            const sLower = s.toLowerCase();
+            activeAudios._list = activeAudios._list.filter(function(item) {
+                const hit = isExt ? (item.file === sLower || item.rawFile === sLower) : (item.tag === s);
+                if (hit) item.audio.pause();
+                return !hit;
+            });
         }
         return;
     }

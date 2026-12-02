@@ -7,6 +7,146 @@ const CHAR_DIV_U = String.fromCharCode(0xF7);  // ÷
 const CHAR_FW_SP = String.fromCharCode(0x3000); // 全角スペース
 const CHAR_BSLASH = String.fromCharCode(92);   // \
 
+const SURROGATE_PAIR_RE = /[\uD800-\uDFFF]/;
+const DEFAULT_INPUT_TOK_RE = /[^\s\u3000]+/g;
+
+// Alt + アルファベット によるギリシャ文字入力テーブル (KeyA 〜 KeyZ)
+const GREEK_KEY_MAP = {
+    KeyA: { lower: 'α', upper: 'Α' }, // Alpha
+    KeyB: { lower: 'β', upper: 'Β' }, // Beta
+    KeyC: { lower: 'χ', upper: 'Χ' }, // Chi
+    KeyD: { lower: 'δ', upper: 'Δ' }, // Delta
+    KeyE: { lower: 'ε', upper: 'Ε' }, // Epsilon
+    KeyF: { lower: 'φ', upper: 'Φ' }, // Phi
+    KeyG: { lower: 'γ', upper: 'Γ' }, // Gamma
+    KeyH: { lower: 'η', upper: 'Η' }, // Eta
+    KeyI: { lower: 'ι', upper: 'Ι' }, // Iota
+    KeyJ: { lower: 'ϑ', upper: 'Θ' }, // Theta symbol / Theta
+    KeyK: { lower: 'κ', upper: 'Κ' }, // Kappa
+    KeyL: { lower: 'λ', upper: 'Λ' }, // Lambda
+    KeyM: { lower: 'μ', upper: 'Μ' }, // Mu
+    KeyN: { lower: 'ν', upper: 'Ν' }, // Nu
+    KeyO: { lower: 'ο', upper: 'Ο' }, // Omicron
+    KeyP: { lower: 'π', upper: 'Π' }, // Pi
+    KeyQ: { lower: 'θ', upper: 'Θ' }, // Theta
+    KeyR: { lower: 'ρ', upper: 'Ρ' }, // Rho
+    KeyS: { lower: 'σ', upper: 'Σ' }, // Sigma
+    KeyT: { lower: 'τ', upper: 'Τ' }, // Tau
+    KeyU: { lower: 'υ', upper: 'Υ' }, // Upsilon
+    KeyV: { lower: 'ς', upper: 'Σ' }, // Final Sigma / Sigma
+    KeyW: { lower: 'ω', upper: 'Ω' }, // Omega
+    KeyX: { lower: 'ξ', upper: 'Ξ' }, // Xi
+    KeyY: { lower: 'ψ', upper: 'Ψ' }, // Psi
+    KeyZ: { lower: 'ζ', upper: 'Ζ' }  // Zeta
+};
+
+// Windows の Alt+Shift (OS言語切替) フックによって片方のモディファイアフラグが落とされる問題への対策ステート
+const greekModifierState = {
+    altDown: false,
+    shiftDown: false,
+    altShiftLatched: false,
+    lastLatchTime: 0
+};
+
+function updateGreekModifierOnKeyDown(e) {
+    if (!e) return;
+    const code = e.code || '';
+    const key = e.key || '';
+    if (key === 'Alt' || code === 'AltLeft' || code === 'AltRight') {
+        greekModifierState.altDown = true;
+    }
+    if (key === 'Shift' || code === 'ShiftLeft' || code === 'ShiftRight') {
+        greekModifierState.shiftDown = true;
+    }
+    const hasAlt = Boolean(e.altKey || greekModifierState.altDown);
+    const hasShift = Boolean(e.shiftKey || greekModifierState.shiftDown);
+    if (hasAlt && hasShift) {
+        greekModifierState.altShiftLatched = true;
+        greekModifierState.lastLatchTime = Date.now();
+    } else if (!e.altKey && !e.shiftKey && key !== 'Alt' && key !== 'Shift') {
+        greekModifierState.altDown = false;
+        greekModifierState.shiftDown = false;
+        greekModifierState.altShiftLatched = false;
+    }
+}
+
+function updateGreekModifierOnKeyUp(e) {
+    if (!e) return;
+    const code = e.code || '';
+    const key = e.key || '';
+    if (key === 'Alt' || code === 'AltLeft' || code === 'AltRight') {
+        greekModifierState.altDown = false;
+        if (!e.shiftKey && !greekModifierState.shiftDown) {
+            greekModifierState.altShiftLatched = false;
+        }
+    }
+    if (key === 'Shift' || code === 'ShiftLeft' || code === 'ShiftRight') {
+        greekModifierState.shiftDown = false;
+        if (!e.altKey && !greekModifierState.altDown) {
+            greekModifierState.altShiftLatched = false;
+        }
+    }
+    if (!e.altKey && !e.shiftKey && !greekModifierState.altDown && !greekModifierState.shiftDown) {
+        greekModifierState.altShiftLatched = false;
+    }
+}
+
+function resetGreekModifierState() {
+    greekModifierState.altDown = false;
+    greekModifierState.shiftDown = false;
+    greekModifierState.altShiftLatched = false;
+}
+
+window.addEventListener('keydown', updateGreekModifierOnKeyDown, true);
+window.addEventListener('keyup', updateGreekModifierOnKeyUp, true);
+window.addEventListener('blur', resetGreekModifierState);
+
+function getGreekCharFromKeyEvent(e) {
+    if (!e || e.ctrlKey || e.metaKey) return null;
+
+    updateGreekModifierOnKeyDown(e);
+
+    const isRecentLatch = greekModifierState.altShiftLatched && (Date.now() - greekModifierState.lastLatchTime < 5000);
+    const isAltActive = Boolean(
+        e.altKey ||
+        greekModifierState.altDown ||
+        (isRecentLatch && (e.shiftKey || greekModifierState.shiftDown))
+    );
+
+    if (!isAltActive) return null;
+
+    let code = e.code;
+    if (!code || !Object.prototype.hasOwnProperty.call(GREEK_KEY_MAP, code)) {
+        if (e.key && e.key.length === 1 && isAsciiAlpha(e.key)) {
+            code = 'Key' + e.key.toUpperCase();
+        } else if (typeof e.keyCode === 'number' && e.keyCode >= 65 && e.keyCode <= 90) {
+            code = 'Key' + String.fromCharCode(e.keyCode);
+        }
+    }
+
+    if (code && Object.prototype.hasOwnProperty.call(GREEK_KEY_MAP, code)) {
+        const entry = GREEK_KEY_MAP[code];
+        const capsOn = (typeof e.getModifierState === 'function') ? e.getModifierState('CapsLock') : false;
+        const isUpper = Boolean(
+            e.shiftKey ||
+            greekModifierState.shiftDown ||
+            isRecentLatch ||
+            capsOn ||
+            (e.key && e.key.length === 1 && e.key >= 'A' && e.key <= 'Z')
+        );
+        // 入力確定後もAlt+Shiftを押し続けている場合は連続入力できるようタイムスタンプを更新
+        if (isRecentLatch) {
+            greekModifierState.lastLatchTime = Date.now();
+        }
+        return isUpper ? entry.upper : entry.lower;
+    }
+    return null;
+}
+
+function hasSurrogatePair(str) {
+    return SURROGATE_PAIR_RE.test(str);
+}
+
 function isSpaceChar(ch) {
     if (!ch) return false;
     return ch === ' ' || ch === '\t' || ch === CHAR_FW_SP;
@@ -82,12 +222,12 @@ function isCanonicalSafeIntString(s) {
     if (len === 0 || len > 15) return false;
     if (s === '0') return true;
     let i = 0;
-    if (s.charCodeAt(0) === 45) { // '-'
+    if (s.charCodeAt(0) === 45) {
         if (len === 1) return false;
         i = 1;
     }
     const first = s.charCodeAt(i);
-    if (first < 49 || first > 57) return false; // '1'..'9'
+    if (first < 49 || first > 57) return false;
     for (i++; i < len; i++) {
         const c = s.charCodeAt(i);
         if (c < 48 || c > 57) return false;
@@ -148,12 +288,10 @@ function isNumericLiteralString(str) {
     return isIntString(str) || isBigIntString(str) || isFloatString(str) || isInfinityString(str);
 }
 
-// コードや入力データの読み込み時に1回だけゼロ幅スペースを除去する関数
 function stripZeroWidthChars(str) {
     return String(str ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '');
 }
 
-// ホットパス用: 正規表現や1文字ずつの再構築を行わず、前後の空白トリムのみを高速に行う
 function cleanText(str) {
     if (typeof str === 'number') return String(str);
     const s = String(str ?? '');
@@ -164,6 +302,12 @@ function cleanText(str) {
     while (start < end && isSpaceChar(s[start])) start++;
     while (end > start && isSpaceChar(s[end - 1])) end--;
     return (start === 0 && end === len) ? s : s.slice(start, end);
+}
+
+function toCasicKey(str) {
+    return cleanText(str).replace(/[A-Z]/g, function(ch) {
+        return String.fromCharCode(ch.charCodeAt(0) + 32);
+    });
 }
 
 function unescapeCasicString(str) {
@@ -181,6 +325,38 @@ function xor32(a, b) {
 
 function xorBig(a, b) {
     return (a | b) & ~(a & b);
+}
+
+function getCasicUniqKey(v) {
+    if (typeof v === 'number') {
+        if (Number.isInteger(v)) return 'N:' + (v === 0 ? '0' : String(v));
+        if (!Number.isFinite(v)) return v < 0 ? 'N:-inf' : 'N:inf';
+        return 'N:' + normalizeCasicDecimalString(String(v));
+    }
+    if (Array.isArray(v) || isPlainDictObject(v)) {
+        return 'O:' + JSON.stringify(v);
+    }
+    const s = String(v ?? '');
+    if (isNumericLiteralString(s)) {
+        const c = cleanText(s);
+        if (isInfinityString(c)) return c.startsWith('-') ? 'N:-inf' : 'N:inf';
+        return 'N:' + normalizeCasicDecimalString(c);
+    }
+    return 'S:' + toDisplayString(s);
+}
+
+function deduplicateCasicArrayFast(arr) {
+    const seen = new Set();
+    const out = [];
+    for (let i = 0; i < arr.length; i++) {
+        const item = arr[i];
+        const key = getCasicUniqKey(item);
+        if (!seen.has(key)) {
+            seen.add(key);
+            out.push(item);
+        }
+    }
+    return out;
 }
 
 // ==========================================
@@ -488,7 +664,6 @@ const ASSIGN_OPS = ['/.=', '+=', '-=', '&=', '*=', '/=', '%=', '='];
 // 3. 変数・配列・辞書のスコープ管理とフォーマット
 // ==========================================
 
-// 15桁以下の安全な整数は JS の number 型のまま保持する
 function toVarStorage(val) {
     if (typeof val === 'number') {
         return Number.isSafeInteger(val) ? val : formatFloatStorage(val);
@@ -506,7 +681,7 @@ function getCurrentCallFrame() {
 }
 
 function resolveVarScope(rawName) {
-    const key = cleanText(rawName).toLowerCase();
+    const key = toCasicKey(rawName);
     const frame = getCurrentCallFrame();
     if (key.startsWith('_')) {
         if (!frame) {
@@ -521,7 +696,7 @@ function resolveVarScope(rawName) {
 }
 
 function getVar(name) {
-    const key = cleanText(name).toLowerCase();
+    const key = toCasicKey(name);
     if (Object.prototype.hasOwnProperty.call(state.asyncTempVars, key)) {
         return state.asyncTempVars[key];
     }
@@ -540,7 +715,7 @@ function getVar(name) {
 }
 
 function setVar(name, val) {
-    const key = cleanText(name).toLowerCase();
+    const key = toCasicKey(name);
     if (key === 'true' || key === 'false') return;
     if (state.isGameMode && (key === 'mouse_x' || key === 'mouse_y' || key === 'mouse_wheel')) return;
     const stored = toVarStorage(val);
@@ -554,13 +729,13 @@ function setVar(name, val) {
 }
 
 function stripArraySuffix(name) {
-    const lower = cleanText(name).toLowerCase();
-    return lower.endsWith('[]') ? lower.slice(0, -2) : lower;
+    const key = toCasicKey(name);
+    return key.endsWith('[]') ? key.slice(0, -2) : key;
 }
 
 function stripDictSuffix(name) {
-    const lower = cleanText(name).toLowerCase();
-    return lower.endsWith('{}') ? lower.slice(0, -2) : lower;
+    const key = toCasicKey(name);
+    return key.endsWith('{}') ? key.slice(0, -2) : key;
 }
 
 function resolveArrayStore(name) {
@@ -773,7 +948,7 @@ function parseCasicJsonToDict(rawVal) {
 }
 
 // ==========================================
-// 4. 入力データ読み取りヘルパー（キャッシュ＆1回のみゼロ幅除去）
+// 4. 入力データ読み取りヘルパー
 // ==========================================
 
 function getRawInputString() {
@@ -792,36 +967,31 @@ function getRawInputString() {
 
 function readNextInputToken(customSep, advancePtr) {
     const text = getRawInputString();
-    let pos = state.inputPtr;
+    const pos = state.inputPtr;
 
     if (pos >= text.length) {
         return { token: "", eof: true };
     }
 
     if (customSep === null || customSep === undefined) {
-        while (pos < text.length && isDefaultDelimChar(text[pos])) {
-            pos++;
-        }
-        if (pos >= text.length) {
+        DEFAULT_INPUT_TOK_RE.lastIndex = pos;
+        const m = DEFAULT_INPUT_TOK_RE.exec(text);
+        if (!m) {
             if (advancePtr) state.inputPtr = text.length;
             return { token: "", eof: true };
         }
-        const start = pos;
-        while (pos < text.length && !isDefaultDelimChar(text[pos])) {
-            pos++;
-        }
-        const token = text.slice(start, pos);
         if (advancePtr) {
-            state.inputPtr = (pos < text.length) ? (pos + 1) : pos;
+            const endIdx = m.index + m[0].length;
+            state.inputPtr = endIdx < text.length ? (endIdx + 1) : text.length;
         }
-        return { token: token, eof: false };
+        return { token: m[0], eof: false };
     }
 
     const sep = String(customSep);
     if (sep === '') {
-        const chars = Array.from(text.slice(pos));
-        if (chars.length === 0) return { token: "", eof: true };
-        const firstChar = chars[0];
+        const rem = text.slice(pos);
+        const firstChar = hasSurrogatePair(rem) ? Array.from(rem)[0] : rem[0];
+        if (!firstChar) return { token: "", eof: true };
         if (advancePtr) state.inputPtr = pos + firstChar.length;
         return { token: firstChar, eof: false };
     }
@@ -848,9 +1018,10 @@ function readInputChars(nChars, advancePtr) {
     if (pos >= text.length || nChars <= 0) {
         return "";
     }
-    const restChars = Array.from(text.slice(pos));
-    const slicedChars = restChars.slice(0, nChars);
-    const resultStr = slicedChars.join('');
+    const rem = text.slice(pos);
+    const resultStr = hasSurrogatePair(rem)
+        ? Array.from(rem).slice(0, nChars).join('')
+        : rem.slice(0, nChars);
     if (advancePtr) {
         state.inputPtr = pos + resultStr.length;
     }

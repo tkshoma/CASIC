@@ -9,6 +9,8 @@ const casicCanvas = (function() {
     let ctx = null;
     let offscreenCanvas = null;
     let offCtx = null;
+    let sharpCanvas = null;
+    let sharpCtx = null;
     
     let canvasWidth = 480;
     let canvasHeight = 360;
@@ -30,8 +32,8 @@ const casicCanvas = (function() {
         const casicX = Math.floor(relX * canvasWidth);
         const casicY = Math.floor((1 - relY) * canvasHeight);
 
-        keyInputState.mouseX = Math.max(0, Math.min(canvasWidth, casicX));
-        keyInputState.mouseY = Math.max(0, Math.min(canvasHeight, casicY));
+        keyInputState.mouseX = Math.max(0, Math.min(canvasWidth - 1, casicX));
+        keyInputState.mouseY = Math.max(0, Math.min(canvasHeight - 1, casicY));
     }
 
     function init() {
@@ -45,6 +47,11 @@ const casicCanvas = (function() {
         offscreenCanvas.width = canvasWidth;
         offscreenCanvas.height = canvasHeight;
         offCtx = offscreenCanvas.getContext('2d', { alpha: false });
+
+        sharpCanvas = document.createElement('canvas');
+        sharpCanvas.width = canvasWidth;
+        sharpCanvas.height = canvasHeight;
+        sharpCtx = sharpCanvas.getContext('2d', { willReadFrequently: true });
         
         resetCanvasState();
 
@@ -169,15 +176,12 @@ const casicCanvas = (function() {
     }
 
     function updateImageRendering() {
-        const isSmall = (canvasWidth <= 240 || canvasHeight <= 240);
-        const renderStyle = (!isAntiAlias || isSmall) ? 'pixelated' : 'auto';
-        
         if (canvasEl) {
-            canvasEl.style.imageRendering = renderStyle;
+            canvasEl.style.imageRendering = 'pixelated';
         }
         if (typeof popupWindows !== 'undefined' && popupWindows.canvas && !popupWindows.canvas.closed) {
             const pCanv = popupWindows.canvas.document.getElementById('popup-canvas');
-            if (pCanv) pCanv.style.imageRendering = renderStyle;
+            if (pCanv) pCanv.style.imageRendering = 'pixelated';
         }
     }
 
@@ -195,6 +199,7 @@ const casicCanvas = (function() {
         
         if (canvasEl) { canvasEl.width = canvasWidth; canvasEl.height = canvasHeight; }
         if (offscreenCanvas) { offscreenCanvas.width = canvasWidth; offscreenCanvas.height = canvasHeight; }
+        if (sharpCanvas) { sharpCanvas.width = canvasWidth; sharpCanvas.height = canvasHeight; }
         
         const titleEl = document.getElementById('canvas-title');
         if (titleEl) titleEl.textContent = 'Canvas (' + canvasWidth + 'x' + canvasHeight + ')';
@@ -216,6 +221,57 @@ const casicCanvas = (function() {
         updateImageRendering();
     }
 
+    function drawSharp(userAlpha, drawFn) {
+        if (!offCtx) return;
+        const alphaVal = (userAlpha !== undefined && userAlpha !== null && userAlpha !== '') ? Number(userAlpha) : 1;
+        if (alphaVal <= 0) return;
+
+        if (isAntiAlias) {
+            offCtx.save();
+            offCtx.globalAlpha = Math.max(0, Math.min(1, alphaVal));
+            drawFn(offCtx);
+            offCtx.restore();
+            return;
+        }
+
+        if (!sharpCanvas || !sharpCtx) {
+            sharpCanvas = document.createElement('canvas');
+            sharpCanvas.width = canvasWidth;
+            sharpCanvas.height = canvasHeight;
+            sharpCtx = sharpCanvas.getContext('2d', { willReadFrequently: true });
+        }
+        if (sharpCanvas.width !== canvasWidth || sharpCanvas.height !== canvasHeight) {
+            sharpCanvas.width = canvasWidth;
+            sharpCanvas.height = canvasHeight;
+        }
+
+        sharpCtx.clearRect(0, 0, canvasWidth, canvasHeight);
+        sharpCtx.save();
+        sharpCtx.imageSmoothingEnabled = false;
+        sharpCtx.globalAlpha = 1.0;
+        drawFn(sharpCtx);
+        sharpCtx.restore();
+
+        const imgData = sharpCtx.getImageData(0, 0, canvasWidth, canvasHeight);
+        const data = imgData.data;
+        const targetA = Math.max(0, Math.min(255, Math.round(alphaVal * 255)));
+
+        for (let i = 0; i < data.length; i += 4) {
+            if (data[i + 3] >= 127) {
+                data[i + 3] = targetA;
+            } else {
+                data[i + 3] = 0;
+            }
+        }
+
+        sharpCtx.putImageData(imgData, 0, 0);
+        offCtx.save();
+        offCtx.globalAlpha = 1.0;
+        offCtx.imageSmoothingEnabled = false;
+        offCtx.drawImage(sharpCanvas, 0, 0);
+        offCtx.restore();
+    }
+
     function clear(colorStr) {
         if (!offCtx) return;
         offCtx.save();
@@ -232,7 +288,9 @@ const casicCanvas = (function() {
         updateImageRendering();
     }
 
-    function transformY(casicY) { return canvasHeight - casicY; }
+    // マス (casicX, casicY) の中心を指す Canvas 内部座標へ変換
+    function transformX(casicX) { return casicX + 0.5; }
+    function transformY(casicY) { return canvasHeight - 0.5 - casicY; }
 
     function getPixelColorHex(x, y) {
         if (!offCtx) return "#ffffff";
@@ -250,7 +308,9 @@ const casicCanvas = (function() {
     return {
         init: init, toggleVisibility: toggleVisibility, show: show, toggleFullscreen: toggleFullscreen,
         reset: resetCanvasState, setSize: setSize, setSmooth: setSmooth, clear: clear, flush: flush,
-        transformY: transformY, getPixelColorHex: getPixelColorHex,
+        transformX: transformX, transformY: transformY, getPixelColorHex: getPixelColorHex,
+        isSmooth: function() { return isAntiAlias; },
+        drawSharp: drawSharp,
         getOffscreenCtx: function() { return offCtx; },
         getOffscreenCanvas: function() { return offscreenCanvas; },
         getWidth: function() { return canvasWidth; }, getHeight: function() { return canvasHeight; }

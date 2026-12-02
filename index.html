@@ -345,12 +345,16 @@
                         <div class="header-actions" style="gap:10px;">
                             <label style="font-size:12px; color:#ccc; display:inline-flex; align-items:center; gap:4px; cursor:pointer; user-select:none;">
                                 <input type="checkbox" id="js-include-runtime" checked onchange="refreshTranspiledJsUI()">
-                                ランタイムを含める (AtCoder / Node.js 単体実行用)
+                                ランタイムを含める
+                            </label>
+                            <label style="font-size:12px; color:#9cdcfe; display:inline-flex; align-items:center; gap:4px; cursor:pointer; user-select:none; font-weight:bold;">
+                                <input type="checkbox" id="js-export-html" onchange="refreshTranspiledJsUI()">
+                                HTML形式で出力 (.html単体実行用)
                             </label>
                             <span id="js-transpile-status" style="font-size:12px; color:#4ec9b0; font-weight:bold;"></span>
                             <button class="small-tool-btn" onclick="refreshTranspiledJsUI()">🔄 再変換</button>
-                            <button class="small-tool-btn run-mini-btn" style="padding:4px 12px; font-size:12px;" onclick="copyTranspiledJs()">📋 JSをコピー</button>
-                            <button class="small-tool-btn" style="padding:4px 10px; font-size:12px;" onclick="downloadTranspiledJs()">💾 .js保存</button>
+                            <button class="small-tool-btn run-mini-btn" style="padding:4px 12px; font-size:12px;" onclick="copyTranspiledJs()">📋 コピー</button>
+                            <button id="btn-download-transpiled" class="small-tool-btn" style="padding:4px 10px; font-size:12px;" onclick="downloadTranspiledJs()">💾 .js保存</button>
                         </div>
                     </div>
                     <textarea id="js-transpile-output" readonly spellcheck="false" style="flex:1; width:100%; resize:none; background:#1e1e1e; color:#d4d4d4; border:1px solid #444; border-radius:4px; padding:14px; box-sizing:border-box; font-family:var(--vscode-font); font-size:14px; line-height:1.5; outline:none; white-space:pre; overflow:auto;"></textarea>

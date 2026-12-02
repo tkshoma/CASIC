@@ -1,5 +1,5 @@
 // ==========================================
-// CASIC -> JavaScript トランスコンパイラ 高速・Tree-shaking対応版 (casic-transpile.js)
+// CASIC -> JavaScript / HTML トランスコンパイラ (casic-transpile.js)
 // ==========================================
 
 // 1. 仮想タブ切り替えの拡張（「⚡ JS変換」タブ対応）
@@ -33,7 +33,7 @@
 })();
 
 // ==========================================
-// 2. 識別子変換・非同期/ゲーム判定・シンボル収集
+// 2. 識別子変換・非同期/ゲーム判定・シンボル収集（ギリシャ文字の大文字小文字区別対応）
 // ==========================================
 
 const GAME_SYS_VARS = new Set(['mouse_x', 'mouse_y', 'mouse_wheel']);
@@ -46,12 +46,20 @@ const GAME_GFX_FUNCS = new Set([
     'key', 'key_down', 'key_up', 'fps'
 ]);
 
-// 引数配列 [...] と文字列ディスパッチを介さず _rt.f_<name>(...) で直接呼び出す頻出組み込み関数
 const DIRECT_BUILTIN_FUNCS = new Set([
     'abs', 'not', 'sqrt', 'round', 'floor', 'ceil', 'trunc',
     'min', 'max', 'sum', 'len', 'clamp', 'find', 'bs',
     'ord', 'chr', 'str', 'num', 'big', 'if'
 ]);
+
+function normalizeCasicIdent(rawName) {
+    if (typeof toCasicKey === 'function') {
+        return toCasicKey(rawName);
+    }
+    return cleanText(rawName).replace(/[A-Z]/g, function(ch) {
+        return String.fromCharCode(ch.charCodeAt(0) + 32);
+    });
+}
 
 function isCanonicalSafeIntLiteral(s) {
     if (!s || s.length === 0 || s.length > 15) return false;
@@ -70,7 +78,7 @@ function isCanonicalSafeIntLiteral(s) {
 }
 
 function toJsVarName(rawName, ctx) {
-    const key = cleanText(rawName).toLowerCase();
+    const key = normalizeCasicIdent(rawName);
     if (key.startsWith('_')) {
         if (ctx && ctx.inFunction) ctx.localVars.add(key);
         return '_l_' + key;
@@ -104,7 +112,7 @@ function toJsDictName(rawName, ctx) {
 }
 
 function toJsFuncName(rawName) {
-    const key = cleanText(rawName).toLowerCase();
+    const key = normalizeCasicIdent(rawName);
     return '_f_' + key;
 }
 
@@ -127,7 +135,7 @@ function scanSingleStatementForSymbols(stmtRaw, ctx) {
     if (!stmt) return;
 
     const cmdLen = readCommandWordLength(stmt);
-    const rawCmd = cmdLen > 0 ? stmt.slice(0, cmdLen).toLowerCase() : '';
+    const rawCmd = cmdLen > 0 ? normalizeCasicIdent(stmt.slice(0, cmdLen)) : '';
     const normCmd = normalizeCommandName(rawCmd);
     const restAfterCmd = stmt.slice(cmdLen);
     const rest = cleanText(restAfterCmd);
@@ -135,14 +143,16 @@ function scanSingleStatementForSymbols(stmtRaw, ctx) {
     if (rawCmd === 'fun' && (stmt.length === 3 || isSpaceChar(stmt[3]))) {
         const parsedFun = parseFunHeader(rest);
         if (!parsedFun.error) {
-            ctx.userFunctions.add(parsedFun.funcNameLower);
+            const fnKey = normalizeCasicIdent(parsedFun.funcName);
+            const normParams = parsedFun.params.map(normalizeCasicIdent);
+            ctx.userFunctions.add(fnKey);
             if (parsedFun.inlineCode) {
                 const tempFnCtx = {
                     inFunction: true,
                     isAsyncMode: ctx.isAsyncMode,
                     needsGameRuntime: ctx.needsGameRuntime,
                     usedBuiltins: ctx.usedBuiltins,
-                    paramSet: new Set(parsedFun.params),
+                    paramSet: new Set(normParams),
                     localVars: new Set(),
                     localArrays: new Set(),
                     localDicts: new Set(),
@@ -168,18 +178,18 @@ function scanSingleStatementForSymbols(stmtRaw, ctx) {
         let i = 1;
         while (i < stmt.length && isIdentPartChar(stmt[i])) i++;
         const ident = stmt.slice(0, i);
-        const lower = ident.toLowerCase();
+        const keyIdent = normalizeCasicIdent(ident);
         const afterIdent = cleanText(stmt.slice(i));
 
         if (afterIdent.startsWith('{}')) {
             const op = matchAssignmentOp(cleanText(afterIdent.slice(2)));
             if (op) {
-                toJsDictName(lower, ctx);
+                toJsDictName(keyIdent, ctx);
                 return;
             }
         }
         if (afterIdent.startsWith('[')) {
-            if (!isKnownDictInCtx(lower, ctx)) {
+            if (!isKnownDictInCtx(keyIdent, ctx)) {
                 let depth = 0, q = null, closeIdx = -1;
                 for (let j = 0; j < afterIdent.length; j++) {
                     const c = afterIdent[j];
@@ -191,13 +201,13 @@ function scanSingleStatementForSymbols(stmtRaw, ctx) {
                     }
                 }
                 if (closeIdx !== -1 && matchAssignmentOp(cleanText(afterIdent.slice(closeIdx + 1)))) {
-                    toJsArrName(lower, ctx);
+                    toJsArrName(keyIdent, ctx);
                     return;
                 }
             }
         }
-        if (!COMMAND_KEYWORDS.has(lower) && matchAssignmentOp(afterIdent)) {
-            toJsVarName(lower, ctx);
+        if (!COMMAND_KEYWORDS.has(keyIdent) && matchAssignmentOp(afterIdent)) {
+            toJsVarName(keyIdent, ctx);
             return;
         }
     }
@@ -298,7 +308,9 @@ function preScanSymbolsForTranspile(lines, cfStructure, ctx) {
         const info = (cfStructure && cfStructure.lineInfos[lIdx]) ? cfStructure.lineInfos[lIdx] : classifyControlLine(lines[lIdx]);
 
         if (!ctx.inFunction && info.kind === 'fun_multi' && info.block) {
-            ctx.userFunctions.add(info.funcNameLower);
+            const fnKey = normalizeCasicIdent(info.funcName || info.funcNameLower);
+            const normParams = (info.params || []).map(normalizeCasicIdent);
+            ctx.userFunctions.add(fnKey);
             const fnBodyLines = lines.slice(lIdx + 1, info.block.endLine);
             const fnCf = buildControlFlowStructure(fnBodyLines, 1, false);
             const tempFnCtx = {
@@ -306,7 +318,7 @@ function preScanSymbolsForTranspile(lines, cfStructure, ctx) {
                 isAsyncMode: ctx.isAsyncMode,
                 needsGameRuntime: ctx.needsGameRuntime,
                 usedBuiltins: ctx.usedBuiltins,
-                paramSet: new Set(info.params),
+                paramSet: new Set(normParams),
                 localVars: new Set(),
                 localArrays: new Set(),
                 localDicts: new Set(),
@@ -556,7 +568,7 @@ function tokenizeExpressionForTranspile(exprStr) {
             let end = i + 1;
             while (end < len && isIdentPartChar(exprStr[end])) end++;
             let word = exprStr.slice(i, end);
-            let lower = word.toLowerCase();
+            let lower = normalizeCasicIdent(word);
 
             if (word === '_') throw new Error('"_" 単体を変数名として使用することはできません');
 
@@ -594,7 +606,7 @@ function tokenizeExpressionForTranspile(exprStr) {
 
 function resolveIdentifierNodeAsCollectionOrVar(node, ctx) {
     if (!node || !node.identName) return node ? node.code : '""';
-    const key = cleanText(node.identName).toLowerCase();
+    const key = normalizeCasicIdent(node.identName);
     if (key === 'true') return '1';
     if (key === 'false') return '0';
     if (ctx.needsGameRuntime && GAME_SYS_VARS.has(key) && !(ctx.inFunction && ctx.paramSet && ctx.paramSet.has(key))) {
@@ -619,11 +631,11 @@ function transpileArgAllowingCollection(exprStr, ctx) {
         return toJsDictName(s, ctx);
     }
     if (isValidVarIdentifier(s)) {
-        const lower = s.toLowerCase();
-        const isVarKnown = (ctx.inFunction && (lower.startsWith('_') || (ctx.paramSet && ctx.paramSet.has(lower)) || ctx.localVars.has(lower))) || ctx.globalVars.has(lower);
+        const key = normalizeCasicIdent(s);
+        const isVarKnown = (ctx.inFunction && (key.startsWith('_') || (ctx.paramSet && ctx.paramSet.has(key)) || ctx.localVars.has(key))) || ctx.globalVars.has(key);
         if (!isVarKnown) {
-            if (isKnownDictInCtx(lower, ctx)) return toJsDictName(lower, ctx);
-            if (isKnownArrInCtx(lower, ctx)) return toJsArrName(lower, ctx);
+            if (isKnownDictInCtx(key, ctx)) return toJsDictName(key, ctx);
+            if (isKnownArrInCtx(key, ctx)) return toJsArrName(key, ctx);
         }
     }
     return transpileExpressionToJs(s, ctx);
@@ -978,7 +990,6 @@ function transpileTokensToJsNode(tokens, ctx) {
                     indices.push(parseLogicalOr().code);
                 }
                 if (!matchPunc(']')) throw new Error('配列の要素指定に対応する "]" がありません');
-                // 1次元配列アクセスは配列を生成しない専用関数 _rt.a1(arr, idx) に直接変換
                 if (indices.length === 1) {
                     node = {
                         code: '_rt.a1(' + arrCode + ', ' + indices[0] + ')',
@@ -1051,7 +1062,7 @@ function transpileTokensToJsNode(tokens, ctx) {
         if (t.type === 'IDENT') {
             consume();
             const name = t.value;
-            const lower = name.toLowerCase();
+            const key = normalizeCasicIdent(name);
 
             if (matchPunc('(')) {
                 const argNodes = [];
@@ -1063,7 +1074,7 @@ function transpileTokensToJsNode(tokens, ctx) {
                     if (!matchPunc(')')) throw new Error('関数呼び出しに対応する ")" がありません');
                 }
 
-                const normFn = normalizeFunctionName(lower);
+                const normFn = normalizeFunctionName(key);
                 if (ctx && ctx.usedBuiltins) {
                     ctx.usedBuiltins.add(normFn);
                 }
@@ -1074,7 +1085,7 @@ function transpileTokensToJsNode(tokens, ctx) {
 
                 if (normFn === 'prev' || normFn === 'changed') {
                     const firstArg = argNodes[0];
-                    const vKey = (firstArg && firstArg.identName) ? cleanText(firstArg.identName).toLowerCase() : '""';
+                    const vKey = (firstArg && firstArg.identName) ? normalizeCasicIdent(firstArg.identName) : '""';
                     const getterCode = (firstArg && firstArg.identName) ? ('() => ' + toJsVarName(vKey, ctx)) : ('() => ' + (firstArg ? firstArg.code : '""'));
                     return {
                         code: '_rt.' + normFn + '(' + JSON.stringify(vKey) + ', ' + getterCode + ')',
@@ -1084,12 +1095,12 @@ function transpileTokensToJsNode(tokens, ctx) {
                     };
                 }
 
-                if (ctx.userFunctions.has(lower) && !BUILTIN_FUNCTION_NAMES.has(normFn)) {
+                if (ctx.userFunctions.has(key) && !BUILTIN_FUNCTION_NAMES.has(normFn)) {
                     const jsArgs = argNodes.map(function(a) {
                         if (a.rawArrCode) return a.rawArrCode;
                         return resolveIdentifierNodeAsCollectionOrVar(a, ctx);
                     });
-                    const callExpr = toJsFuncName(lower) + '(' + jsArgs.join(', ') + ')';
+                    const callExpr = toJsFuncName(key) + '(' + jsArgs.join(', ') + ')';
                     return {
                         code: ctx.isAsyncMode ? ('(await ' + callExpr + ')') : callExpr,
                         isTrueSpecial: false,
@@ -1114,7 +1125,6 @@ function transpileTokensToJsNode(tokens, ctx) {
                 const isBoolFn = (normFn === 'not' || normFn === 'has' || normFn === 'key' || normFn === 'key_down' || normFn === 'key_up');
                 const isDirectFn = isBoolFn || ['abs', 'sqrt', 'round', 'floor', 'ceil', 'trunc', 'fix', 'min', 'max', 'sum', 'gcd', 'lcm', 'base', 'clamp', 'dist', 'sin', 'cos', 'tan', 'dx', 'dy', 'atan2', 'angle', 'band', 'bor', 'bxor', 'bnot', 'len', 'find', 'bs', 'ord', 'big', 'num'].indexOf(normFn) !== -1;
 
-                // 頻出組み込み関数は _rt.f_<name>(...) でダイレクト呼び出し
                 if (DIRECT_BUILTIN_FUNCS.has(normFn)) {
                     return {
                         code: '_rt.f_' + normFn + '(' + jsArgs.join(', ') + ')',
@@ -1132,24 +1142,24 @@ function transpileTokensToJsNode(tokens, ctx) {
                 };
             }
 
-            if (lower === 'true') return { code: '1', isTrueSpecial: true, identName: 'true', isBoolInt: true, isDirectVarVal: true };
-            if (lower === 'false') return { code: '0', isTrueSpecial: false, identName: 'false', isBoolInt: true, isDirectVarVal: true };
+            if (key === 'true') return { code: '1', isTrueSpecial: true, identName: 'true', isBoolInt: true, isDirectVarVal: true };
+            if (key === 'false') return { code: '0', isTrueSpecial: false, identName: 'false', isBoolInt: true, isDirectVarVal: true };
 
-            if (ctx.needsGameRuntime && GAME_SYS_VARS.has(lower) && !(ctx.inFunction && ctx.paramSet && ctx.paramSet.has(lower))) {
-                const backingVar = toJsVarName(lower, ctx);
+            if (ctx.needsGameRuntime && GAME_SYS_VARS.has(key) && !(ctx.inFunction && ctx.paramSet && ctx.paramSet.has(key))) {
+                const backingVar = toJsVarName(key, ctx);
                 return {
-                    code: '_rt.getSysVar(' + JSON.stringify(lower) + ', ' + backingVar + ')',
+                    code: '_rt.getSysVar(' + JSON.stringify(key) + ', ' + backingVar + ')',
                     isTrueSpecial: false,
-                    identName: lower,
+                    identName: key,
                     isBoolInt: false,
                     isDirectVarVal: true
                 };
             }
 
             return {
-                code: toJsVarName(lower, ctx),
+                code: toJsVarName(key, ctx),
                 isTrueSpecial: false,
-                identName: lower,
+                identName: key,
                 isBoolInt: false,
                 isDirectVarVal: true
             };
@@ -1300,12 +1310,12 @@ function tryTranspileVariableAssignment(trimmed, ctx) {
     if (!op) return null;
 
     const rhsRaw = cleanText(rest.slice(op.length));
-    const lower = varName.toLowerCase();
-    if (lower === 'true' || lower === 'false') return '/* Attempted assignment to ' + lower + ' ignored */';
+    const key = normalizeCasicIdent(varName);
+    if (key === 'true' || key === 'false') return '/* Attempted assignment to ' + key + ' ignored */';
 
-    const jsVar = toJsVarName(varName, ctx);
-    const isSysVar = ctx.needsGameRuntime && GAME_SYS_VARS.has(lower) && !(ctx.inFunction && ctx.paramSet && ctx.paramSet.has(lower));
-    const curExpr = isSysVar ? ('_rt.getSysVar(' + JSON.stringify(lower) + ', ' + jsVar + ')') : jsVar;
+    const jsVar = toJsVarName(key, ctx);
+    const isSysVar = ctx.needsGameRuntime && GAME_SYS_VARS.has(key) && !(ctx.inFunction && ctx.paramSet && ctx.paramSet.has(key));
+    const curExpr = isSysVar ? ('_rt.getSysVar(' + JSON.stringify(key) + ', ' + jsVar + ')') : jsVar;
 
     let assignStmt = '';
     if (op === '=') {
@@ -1427,7 +1437,7 @@ function transpileStatementToJs(stmtRaw, lineIdx, indent, ctx) {
         return indent + '/* 解釈できない命令: ' + trimmed + ' */';
     }
 
-    const rawCmdLower = trimmed.slice(0, cmdLen).toLowerCase();
+    const rawCmdLower = normalizeCasicIdent(trimmed.slice(0, cmdLen));
     const cmdLower = normalizeCommandName(rawCmdLower);
     const rest = trimmed.slice(cmdLen);
     const restTrimmed = cleanText(rest);
@@ -1671,7 +1681,7 @@ function transpileStatementToJs(stmtRaw, lineIdx, indent, ctx) {
         if (targetArgs.length === 0) return '';
         const firstTarget = cleanText(targetArgs[0]);
         const isArr = firstTarget.endsWith('[]') || targetArgs.length >= 2 ||
-            (isKnownArrInCtx(firstTarget, ctx) && !ctx.globalVars.has(firstTarget.toLowerCase()));
+            (isKnownArrInCtx(firstTarget, ctx) && !ctx.globalVars.has(normalizeCasicIdent(firstTarget)));
 
         if (cmdLower === 'rev') {
             if (isArr) return indent + toJsArrName(firstTarget, ctx) + '.reverse();';
@@ -1752,7 +1762,7 @@ function transpileStatementToJs(stmtRaw, lineIdx, indent, ctx) {
 
         const hasOptRange = (rawRangeStr !== null && rawRangeStr !== undefined && cleanText(rawRangeStr) !== '');
         const isArrMode = targetSpec.hasExplicitBrackets || hasOptRange ||
-            (isKnownArrInCtx(targetSpec.name, ctx) && !ctx.globalVars.has(targetSpec.name.toLowerCase()));
+            (isKnownArrInCtx(targetSpec.name, ctx) && !ctx.globalVars.has(normalizeCasicIdent(targetSpec.name)));
 
         const s1Code = transpileExpressionToJs(args[1], ctx);
         const s2Code = transpileExpressionToJs(args[2], ctx);
@@ -1815,7 +1825,7 @@ function transpileStatementToJs(stmtRaw, lineIdx, indent, ctx) {
         const targets = splitCommandTargetArgs(parsed.targetStr);
         const lines = [];
         for (let i = 0; i < targets.length; i++) {
-            const vKey = cleanText(targets[i]).toLowerCase();
+            const vKey = normalizeCasicIdent(targets[i]);
             const jsVar = toJsVarName(vKey, ctx);
             lines.push(indent + '_rt.watch(' + enableCode + ', ' + JSON.stringify(vKey) + ', () => ' + jsVar + ');');
         }
@@ -1991,12 +2001,15 @@ function transpileBlockRangeToJs(lines, startIdx, endIdx, cfStructure, indent, c
 }
 
 function transpileUserFunctionToJs(funInfo, bodyLines, parentCf, parentCtx) {
+    const fnKey = normalizeCasicIdent(funInfo.funcName || funInfo.funcNameLower);
+    const normParams = (funInfo.params || []).map(normalizeCasicIdent);
+
     const fnCtx = {
         inFunction: true,
         isAsyncMode: parentCtx.isAsyncMode,
         needsGameRuntime: parentCtx.needsGameRuntime,
         usedBuiltins: parentCtx.usedBuiltins,
-        paramSet: new Set(funInfo.params),
+        paramSet: new Set(normParams),
         localVars: new Set(),
         localArrays: new Set(),
         localDicts: new Set(),
@@ -2011,8 +2024,8 @@ function transpileUserFunctionToJs(funInfo, bodyLines, parentCf, parentCtx) {
         cfStructure: null
     };
 
-    const paramDecls = funInfo.params.map(function(p) { return '_l_' + p; });
-    const paramInitLines = funInfo.params.map(function(p) {
+    const paramDecls = normParams.map(function(p) { return '_l_' + p; });
+    const paramInitLines = normParams.map(function(p) {
         return '    _l_' + p + ' = (_l_' + p + ' === undefined) ? "" : _rt.toVarStr(_l_' + p + ');';
     });
 
@@ -2045,7 +2058,7 @@ function transpileUserFunctionToJs(funInfo, bodyLines, parentCf, parentCtx) {
     const paramInitBlock = paramInitLines.length > 0 ? (paramInitLines.join('\n') + '\n') : '';
     const asyncPrefix = parentCtx.isAsyncMode ? 'async ' : '';
 
-    return asyncPrefix + 'function ' + toJsFuncName(funInfo.funcNameLower) + '(' + paramDecls.join(', ') + ') {\n' +
+    return asyncPrefix + 'function ' + toJsFuncName(fnKey) + '(' + paramDecls.join(', ') + ') {\n' +
            paramInitBlock +
            localDeclLine +
            bodyCode + '\n' +
@@ -2054,7 +2067,7 @@ function transpileUserFunctionToJs(funInfo, bodyLines, parentCf, parentCtx) {
 }
 
 // ==========================================
-// 6. CASIC スタンドアロンJSランタイム生成（a1 / f_* ダイレクト関数 / _TOK_RE 内蔵）
+// 6. CASIC スタンドアロンJSランタイム生成（マス中心座標系 (x+0.5, H-0.5-y) & _drawSharp 内蔵）
 // ==========================================
 
 function buildStandaloneRuntimeJsCode(initialInputStr, importedTextsMap, includeGameSubsystems, usedBuiltinsSet) {
@@ -2164,13 +2177,13 @@ includeGameSubsystems
 '            const c = _gfx.canvas; if (!c) return;',
 '            const r = c.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return;',
 '            const rx = (e.clientX - r.left) / r.width, ry = (e.clientY - r.top) / r.height;',
-'            _keyState.mx = Math.max(0, Math.min(_gfx.w, Math.floor(rx * _gfx.w)));',
-'            _keyState.my = Math.max(0, Math.min(_gfx.h, Math.floor((1 - ry) * _gfx.h)));',
+'            _keyState.mx = Math.max(0, Math.min(_gfx.w - 1, Math.floor(rx * _gfx.w)));',
+'            _keyState.my = Math.max(0, Math.min(_gfx.h - 1, Math.floor((1 - ry) * _gfx.h)));',
 '        });',
 '    }',
 '',
-'    // --- Canvas 描画・音声サブシステム ---',
-'    const _gfx = { w: 480, h: 360, smooth: true, canvas: null, ctx: null, off: null, offCtx: null, audioList: [] };',
+'    // --- Canvas 描画・音声サブシステム (マス中心座標系 & _drawSharp アンチエイリアス二値化内蔵) ---',
+'    const _gfx = { w: 480, h: 360, smooth: true, canvas: null, ctx: null, off: null, offCtx: null, sharp: null, sharpCtx: null, audioList: [] };',
 '    function _ensureCanvas() {',
 '        if (_gfx.offCtx) return _gfx.offCtx;',
 '        if (typeof window !== "undefined" && typeof casicCanvas !== "undefined" && casicCanvas.getOffscreenCtx) {',
@@ -2186,14 +2199,16 @@ includeGameSubsystems
 '            let c = document.getElementById("casic-main-canvas");',
 '            if (!c) {',
 '                c = document.createElement("canvas"); c.id = "casic-main-canvas";',
-'                c.width = _gfx.w; c.height = _gfx.h; c.style.background = "#ffffff"; c.style.border = "1px solid #444";',
+'                c.width = _gfx.w; c.height = _gfx.h; c.style.background = "#ffffff"; c.style.imageRendering = "pixelated";',
 '                document.body.appendChild(c);',
 '            }',
+'            c.style.imageRendering = "pixelated";',
 '            _gfx.canvas = c; _gfx.ctx = c.getContext("2d", { alpha: false });',
 '            _gfx.off = document.createElement("canvas"); _gfx.off.width = _gfx.w; _gfx.off.height = _gfx.h;',
 '            _gfx.offCtx = _gfx.off.getContext("2d", { alpha: false });',
 '            _gfx.offCtx.fillStyle = "#ffffff"; _gfx.offCtx.fillRect(0, 0, _gfx.w, _gfx.h);',
 '            _gfx.ctx.drawImage(_gfx.off, 0, 0);',
+'            if (typeof window !== "undefined" && typeof window._fitCasicCanvas === "function") window._fitCasicCanvas();',
 '        }',
 '        return _gfx.offCtx;',
 '    }',
@@ -2201,7 +2216,35 @@ includeGameSubsystems
 '        if (typeof window !== "undefined" && typeof casicCanvas !== "undefined" && casicCanvas.flush) { casicCanvas.flush(); return; }',
 '        if (_gfx.ctx && _gfx.off) _gfx.ctx.drawImage(_gfx.off, 0, 0);',
 '    }',
-'    function _ty(y) { return _gfx.h - y; }',
+'    function _drawSharp(userAlpha, drawFn) {',
+'        const ctx = _ensureCanvas(); if (!ctx) return;',
+'        const aVal = (userAlpha !== undefined && userAlpha !== null && userAlpha !== "") ? Number(userAlpha) : 1;',
+'        if (aVal <= 0) return;',
+'        if (typeof window !== "undefined" && typeof casicCanvas !== "undefined" && casicCanvas.drawSharp) {',
+'            casicCanvas.drawSharp(aVal, drawFn); return;',
+'        }',
+'        if (_gfx.smooth) {',
+'            ctx.save(); ctx.globalAlpha = Math.max(0, Math.min(1, aVal)); drawFn(ctx); ctx.restore(); return;',
+'        }',
+'        if (!_gfx.sharp || !_gfx.sharpCtx) {',
+'            _gfx.sharp = document.createElement("canvas");',
+'            _gfx.sharp.width = _gfx.w; _gfx.sharp.height = _gfx.h;',
+'            _gfx.sharpCtx = _gfx.sharp.getContext("2d", { willReadFrequently: true });',
+'        }',
+'        if (_gfx.sharp.width !== _gfx.w || _gfx.sharp.height !== _gfx.h) {',
+'            _gfx.sharp.width = _gfx.w; _gfx.sharp.height = _gfx.h;',
+'        }',
+'        const sCtx = _gfx.sharpCtx;',
+'        sCtx.clearRect(0, 0, _gfx.w, _gfx.h);',
+'        sCtx.save(); sCtx.imageSmoothingEnabled = false; sCtx.globalAlpha = 1.0; drawFn(sCtx); sCtx.restore();',
+'        const imgData = sCtx.getImageData(0, 0, _gfx.w, _gfx.h), data = imgData.data;',
+'        const targetA = Math.max(0, Math.min(255, Math.round(aVal * 255)));',
+'        for (let i = 0; i < data.length; i += 4) data[i + 3] = data[i + 3] >= 127 ? targetA : 0;',
+'        sCtx.putImageData(imgData, 0, 0);',
+'        ctx.save(); ctx.globalAlpha = 1.0; ctx.imageSmoothingEnabled = false; ctx.drawImage(_gfx.sharp, 0, 0); ctx.restore();',
+'    }',
+'    function _tx(x) { return x + 0.5; }',
+'    function _ty(y) { return _gfx.h - 0.5 - y; }',
 '    function g_size(w, h) {',
 '        _ensureCanvas();',
 '        if (typeof window !== "undefined" && typeof casicCanvas !== "undefined" && casicCanvas.setSize) {',
@@ -2211,6 +2254,8 @@ includeGameSubsystems
 '        _gfx.w = Math.max(1, toInt(w)); _gfx.h = Math.max(1, toInt(h));',
 '        if (_gfx.canvas) { _gfx.canvas.width = _gfx.w; _gfx.canvas.height = _gfx.h; }',
 '        if (_gfx.off) { _gfx.off.width = _gfx.w; _gfx.off.height = _gfx.h; }',
+'        if (_gfx.sharp) { _gfx.sharp.width = _gfx.w; _gfx.sharp.height = _gfx.h; }',
+'        if (typeof window !== "undefined" && typeof window._fitCasicCanvas === "function") window._fitCasicCanvas();',
 '        g_clear("#ffffff"); _flushCanvas();',
 '    }',
 '    function g_smooth(b) {',
@@ -2224,34 +2269,36 @@ includeGameSubsystems
 '        ctx.save(); ctx.fillStyle = disp(c) || "#ffffff"; ctx.fillRect(0, 0, _gfx.w, _gfx.h); ctx.restore();',
 '    }',
 '    function g_line(opts, args) {',
-'        const ctx = _ensureCanvas(); if (!ctx) return;',
 '        const w = opts[0] != null ? toNum(opts[0]) : 1, c = opts[1] != null ? disp(opts[1]) : "#000000", b = opts[2] != null ? truthy(opts[2]) : false;',
 '        const coords = (args.length === 1 && Array.isArray(args[0]) ? args[0] : args).flat(Infinity).map(v => toNum(v));',
 '        if (coords.length < 4) return;',
-'        ctx.save(); ctx.lineWidth = w; ctx.strokeStyle = c; if (b) { ctx.lineCap = "round"; ctx.lineJoin = "round"; }',
-'        ctx.beginPath(); ctx.moveTo(coords[0], _ty(coords[1]));',
-'        for (let i = 2; i + 1 < coords.length; i += 2) ctx.lineTo(coords[i], _ty(coords[i + 1]));',
-'        ctx.stroke(); ctx.restore();',
+'        _drawSharp(1, (tCtx) => {',
+'            tCtx.lineWidth = w; tCtx.strokeStyle = c;',
+'            tCtx.lineCap = b ? "round" : "square"; tCtx.lineJoin = b ? "round" : "miter";',
+'            tCtx.beginPath(); tCtx.moveTo(_tx(coords[0]), _ty(coords[1]));',
+'            for (let i = 2; i + 1 < coords.length; i += 2) tCtx.lineTo(_tx(coords[i]), _ty(coords[i + 1]));',
+'            tCtx.stroke();',
+'        });',
 '    }',
 '    function g_poly(opt, args) {',
-'        const ctx = _ensureCanvas(); if (!ctx) return;',
 '        const d = opt ? toDict(opt) : {};',
 '        const color = d.color !== undefined ? String(d.color) : "#000000", r = Number(d.r) || 0, alpha = d.alpha !== undefined ? Number(d.alpha) : 1;',
 '        const fill = d.fill !== undefined ? truthy(d.fill) : true, frm = Number(d.frame) || 1;',
 '        const coords = (args.length === 1 && Array.isArray(args[0]) ? args[0] : args).flat(Infinity).map(v => toNum(v));',
 '        if (coords.length < 6) return;',
-'        ctx.save(); ctx.globalAlpha = alpha;',
-'        if (fill) ctx.fillStyle = color; else { ctx.strokeStyle = color; ctx.lineWidth = frm; }',
-'        if (r > 0) ctx.lineJoin = "round";',
-'        ctx.beginPath(); ctx.moveTo(coords[0], _ty(coords[1]));',
-'        for (let i = 2; i + 1 < coords.length; i += 2) ctx.lineTo(coords[i], _ty(coords[i + 1]));',
-'        ctx.closePath(); if (fill) ctx.fill(); else ctx.stroke(); ctx.restore();',
+'        _drawSharp(alpha, (tCtx) => {',
+'            if (fill) tCtx.fillStyle = color; else { tCtx.strokeStyle = color; tCtx.lineWidth = frm; }',
+'            if (r > 0) tCtx.lineJoin = "round";',
+'            tCtx.beginPath(); tCtx.moveTo(_tx(coords[0]), _ty(coords[1]));',
+'            for (let i = 2; i + 1 < coords.length; i += 2) tCtx.lineTo(_tx(coords[i]), _ty(coords[i + 1]));',
+'            tCtx.closePath(); if (fill) tCtx.fill(); else tCtx.stroke();',
+'        });',
 '    }',
 '    function g_rect(opt, args) {',
 '        const ctx = _ensureCanvas(); if (!ctx) return;',
 '        if (args.length >= 3) {',
-'            const c = disp(args[0]) || "#000000", x1 = toNum(args[1]), y1 = toNum(args[2]);',
-'            const x2 = args.length >= 4 ? toNum(args[3]) : x1, y2 = args.length >= 5 ? toNum(args[4]) : y1;',
+'            const c = disp(args[0]) || "#000000", x1 = Math.trunc(toNum(args[1])), y1 = Math.trunc(toNum(args[2]));',
+'            const x2 = Math.trunc(args.length >= 4 ? toNum(args[3]) : x1), y2 = Math.trunc(args.length >= 5 ? toNum(args[4]) : y1);',
 '            const l = Math.min(x1, x2), r = Math.max(x1, x2), b = Math.min(y1, y2), t = Math.max(y1, y2);',
 '            ctx.save(); ctx.globalAlpha = 1; ctx.fillStyle = c; ctx.fillRect(l, _gfx.h - 1 - t, r - l + 1, t - b + 1); ctx.restore(); return;',
 '        }',
@@ -2259,14 +2306,14 @@ includeGameSubsystems
 '        const x = Number(d.x) || 0, y = Number(d.y) || 0, w = Number(d.w) || 1, h = Number(d.h) || 1, rot = Number(d.rot) || 0, r = Number(d.r) || 0;',
 '        const alpha = d.alpha !== undefined ? Number(d.alpha) : 1, color = d.color !== undefined ? String(d.color) : "#000000";',
 '        const fill = d.fill !== undefined ? truthy(d.fill) : true, frm = Number(d.frame) || 1;',
-'        ctx.save(); ctx.globalAlpha = alpha; ctx.translate(x, _ty(y)); ctx.rotate(rot * Math.PI / 180);',
-'        if (fill) ctx.fillStyle = color; else { ctx.strokeStyle = color; ctx.lineWidth = frm; }',
-'        if (r > 0 && ctx.roundRect) { ctx.beginPath(); ctx.roundRect(-w / 2, -h / 2, w, h, r); if (fill) ctx.fill(); else ctx.stroke(); }',
-'        else { if (fill) ctx.fillRect(-w / 2, -h / 2, w, h); else ctx.strokeRect(-w / 2, -h / 2, w, h); }',
-'        ctx.restore();',
+'        _drawSharp(alpha, (tCtx) => {',
+'            tCtx.translate(_tx(x), _ty(y)); tCtx.rotate(rot * Math.PI / 180);',
+'            if (fill) tCtx.fillStyle = color; else { tCtx.strokeStyle = color; tCtx.lineWidth = frm; }',
+'            if (r > 0 && tCtx.roundRect) { tCtx.beginPath(); tCtx.roundRect(-w / 2, -h / 2, w, h, r); if (fill) tCtx.fill(); else tCtx.stroke(); }',
+'            else { if (fill) tCtx.fillRect(-w / 2, -h / 2, w, h); else tCtx.strokeRect(-w / 2, -h / 2, w, h); }',
+'        });',
 '    }',
 '    function g_circle(opt, args) {',
-'        const ctx = _ensureCanvas(); if (!ctx) return;',
 '        let d = {};',
 '        if (args.length >= 4) d = { color: disp(args[0]), x: toNum(args[1]), y: toNum(args[2]), w: toNum(args[3]) * 2, h: toNum(args[3]) * 2, fill: 1 };',
 '        else if (args.length === 3) d = { color: "#000000", x: toNum(args[0]), y: toNum(args[1]), w: toNum(args[2]) * 2, h: toNum(args[2]) * 2, fill: 1 };',
@@ -2274,10 +2321,11 @@ includeGameSubsystems
 '        const x = Number(d.x) || 0, y = Number(d.y) || 0, w = Number(d.w) || 1, h = Number(d.h) || 1, rot = Number(d.rot) || 0;',
 '        const alpha = d.alpha !== undefined ? Number(d.alpha) : 1, color = d.color !== undefined ? String(d.color) : "#000000";',
 '        const fill = d.fill !== undefined ? truthy(d.fill) : true, frm = Number(d.frame) || 1;',
-'        ctx.save(); ctx.globalAlpha = alpha; ctx.translate(x, _ty(y)); ctx.rotate(rot * Math.PI / 180);',
-'        ctx.beginPath(); ctx.ellipse(0, 0, w / 2, h / 2, 0, 0, 2 * Math.PI);',
-'        if (fill) { ctx.fillStyle = color; ctx.fill(); } else { ctx.strokeStyle = color; ctx.lineWidth = frm; ctx.stroke(); }',
-'        ctx.restore();',
+'        _drawSharp(alpha, (tCtx) => {',
+'            tCtx.translate(_tx(x), _ty(y)); tCtx.rotate(rot * Math.PI / 180);',
+'            tCtx.beginPath(); tCtx.ellipse(0, 0, w / 2, h / 2, 0, 0, 2 * Math.PI);',
+'            if (fill) { tCtx.fillStyle = color; tCtx.fill(); } else { tCtx.strokeStyle = color; tCtx.lineWidth = frm; tCtx.stroke(); }',
+'        });',
 '    }',
 '    function g_image(opt, args) {',
 '        const ctx = _ensureCanvas(); if (!ctx || !args.length) return;',
@@ -2293,12 +2341,12 @@ includeGameSubsystems
 '        const w = d.w !== undefined && d.w !== "" ? Number(d.w) : cw, h = d.h !== undefined && d.h !== "" ? Number(d.h) : ch;',
 '        const x = Number(d.x) || 0, y = Number(d.y) || 0, cx = d.cx !== undefined && d.cx !== "" ? Number(d.cx) : w / 2, cy = d.cy !== undefined && d.cy !== "" ? Number(d.cy) : h / 2;',
 '        const rot = Number(d.rot) || 0, alpha = d.alpha !== undefined ? Number(d.alpha) : 1, fx = truthy(d.flipx), fy = truthy(d.flipy), hue = Number(d.hue) || 0;',
-'        ctx.save(); ctx.globalAlpha = alpha; if (hue !== 0) ctx.filter = "hue-rotate(" + hue + "deg)";',
-'        ctx.translate(x, _ty(y)); ctx.rotate(rot * Math.PI / 180); ctx.scale(fx ? -1 : 1, fy ? -1 : 1);',
+'        ctx.save(); ctx.imageSmoothingEnabled = _gfx.smooth; ctx.globalAlpha = alpha; if (hue !== 0) ctx.filter = "hue-rotate(" + hue + "deg)";',
+'        ctx.translate(_tx(x), _ty(y)); ctx.rotate(rot * Math.PI / 180); ctx.scale(fx ? -1 : 1, fy ? -1 : 1);',
 '        ctx.drawImage(img, cx0, cy0, cw, ch, -cx, -(h - cy), w, h); ctx.restore();',
 '    }',
 '    function g_text(opt, args) {',
-'        const ctx = _ensureCanvas(); if (!ctx || !args.length) return;',
+'        if (!args.length) return;',
 '        const d = opt ? toDict(opt) : {}, text = disp(args[0]);',
 '        const x = Number(d.x) || 0, y = Number(d.y) || 0, size = Number(d.size) || 30, rot = Number(d.rot) || 0;',
 '        const color = d.color !== undefined ? String(d.color) : "#000000", alpha = d.alpha !== undefined ? Number(d.alpha) : 1;',
@@ -2307,26 +2355,27 @@ includeGameSubsystems
 '        else if (font.toLowerCase() === "pixel" || font.toLowerCase() === "dotgothic16") font = "\\"DotGothic16\\", sans-serif";',
 '        else if (font.toLowerCase() === "marugo" || font.toLowerCase() === "zen maru gothic") font = "\\"Zen Maru Gothic\\", sans-serif";',
 '        const al = String(d.align || "left").toLowerCase(), val = String(d.valign || "up").toLowerCase();',
-'        ctx.save(); ctx.globalAlpha = alpha; ctx.font = size + "px " + font; ctx.fillStyle = color;',
-'        ctx.textAlign = (al === "middle" || al === "center") ? "center" : (al === "right" ? "right" : "left");',
-'        ctx.textBaseline = (val === "middle" || val === "center") ? "middle" : (val === "down" ? "bottom" : "top");',
-'        ctx.translate(x, _ty(y)); ctx.rotate(rot * Math.PI / 180);',
-'        const wLim = d.w !== undefined && d.w !== "" && d.w !== "∞" ? Number(d.w) : Infinity, lH = d.h !== undefined && d.h !== "" ? Number(d.h) : size * 1.3;',
-'        const lines = text.split("\\n"), drawL = [];',
-'        for (const ln of lines) {',
-'            if (wLim === Infinity) drawL.push(ln);',
-'            else {',
-'                let cur = "";',
-'                for (let j = 0; j < ln.length; j++) {',
-'                    const tst = cur + ln[j];',
-'                    if (ctx.measureText(tst).width > wLim && j > 0) { drawL.push(cur); cur = ln[j]; } else cur = tst;',
+'        _drawSharp(alpha, (tCtx) => {',
+'            tCtx.font = size + "px " + font; tCtx.fillStyle = color;',
+'            tCtx.textAlign = (al === "middle" || al === "center") ? "center" : (al === "right" ? "right" : "left");',
+'            tCtx.textBaseline = (val === "middle" || val === "center") ? "middle" : (val === "down" ? "bottom" : "top");',
+'            tCtx.translate(x, _gfx.h - y); tCtx.rotate(rot * Math.PI / 180);',
+'            const wLim = d.w !== undefined && d.w !== "" && d.w !== "∞" ? Number(d.w) : Infinity, lH = d.h !== undefined && d.h !== "" ? Number(d.h) : size * 1.3;',
+'            const lines = text.split("\\n"), drawL = [];',
+'            for (const ln of lines) {',
+'                if (wLim === Infinity) drawL.push(ln);',
+'                else {',
+'                    let cur = "";',
+'                    for (let j = 0; j < ln.length; j++) {',
+'                        const tst = cur + ln[j];',
+'                        if (tCtx.measureText(tst).width > wLim && j > 0) { drawL.push(cur); cur = ln[j]; } else cur = tst;',
+'                    }',
+'                    drawL.push(cur);',
 '                }',
-'                drawL.push(cur);',
 '            }',
-'        }',
-'        let curY = ctx.textBaseline === "middle" ? (-(drawL.length - 1) * lH / 2) : (ctx.textBaseline === "bottom" ? (-(drawL.length - 1) * lH) : 0);',
-'        for (const dl of drawL) { ctx.fillText(dl, 0, curY); curY += lH; }',
-'        ctx.restore();',
+'            let curY = tCtx.textBaseline === "middle" ? (-(drawL.length - 1) * lH / 2) : (tCtx.textBaseline === "bottom" ? (-(drawL.length - 1) * lH) : 0);',
+'            for (const dl of drawL) { tCtx.fillText(dl, 0, curY); curY += lH; }',
+'        });',
 '    }',
 '    function a_play(opt, args) {',
 '        if (typeof Audio === "undefined" || !args.length) return;',
@@ -2829,6 +2878,10 @@ includeGameSubsystems
         includeGameSubsystems ? '        _flushCanvas();' : '',
 '        if (_outBuf.length === 0) return;',
 '        const text = _outBuf.join(""); _outBuf.length = 0;',
+'        if (typeof document !== "undefined") {',
+'            const box = document.getElementById("casic-stdout-box");',
+'            if (box) { box.style.display = "block"; box.textContent += text; box.scrollTop = box.scrollHeight; return; }',
+'        }',
 '        if (typeof process !== "undefined" && process.stdout) process.stdout.write(text);',
 '        else console.log(text.replace(/\\n$/, ""));',
 '    }',
@@ -2933,10 +2986,10 @@ includeGameSubsystems
 '        if (name === "mouse_wheel") return _keyState.mw;',
 '        return fallback;',
 '    }',
-'    function wait(ms) { _gameMode = true; return new Promise(res => setTimeout(res, Math.max(0, toInt(ms)))); }',
-'    function frame() { _gameMode = true; _lastFrameTime = _now(); _flushCanvas(); return new Promise(res => setTimeout(res, 0)); }',
+'    function wait(ms) { _gameMode = true; flushOutput(); return new Promise(res => setTimeout(res, Math.max(0, toInt(ms)))); }',
+'    function frame() { _gameMode = true; _lastFrameTime = _now(); flushOutput(); return new Promise(res => setTimeout(res, 0)); }',
 '    function stop() {',
-'        _gameMode = true; _flushCanvas();',
+'        _gameMode = true; flushOutput();',
 '        return new Promise(res => {',
 '            if (typeof window !== "undefined" && typeof window.alert === "function") { window.alert("CASIC: stop命令で一時停止しました (OKで続行)"); res(); }',
 '            else res();',
@@ -3471,10 +3524,97 @@ includeGameSubsystems
 }
 
 // ==========================================
-// 7. トランスコンパイル総合エントリポイント & UI操作
+// 7. スタンドアロン HTML ドキュメント生成 & UI操作
 // ==========================================
 
-function transpileCasicToJs(includeRuntime) {
+function buildStandaloneHtmlDocument(jsCode) {
+    return [
+'<!DOCTYPE html>',
+'<html lang="ja">',
+'<head>',
+'    <meta charset="UTF-8">',
+'    <meta name="viewport" content="width=device-width, initial-scale=1.0">',
+'    <title>CASIC App</title>',
+'    <link rel="preconnect" href="https://fonts.googleapis.com">',
+'    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>',
+'    <link href="https://fonts.googleapis.com/css2?family=DotGothic16&family=Zen+Maru+Gothic:wght@400;700&display=swap" rel="stylesheet">',
+'    <style>',
+'        * { box-sizing: border-box; }',
+'        body {',
+'            margin: 0;',
+'            padding: 0;',
+'            background-color: #1e1e1e;',
+'            color: #d4d4d4;',
+'            font-family: Menlo, Monaco, Consolas, "Courier New", monospace;',
+'            width: 100vw;',
+'            height: 100vh;',
+'            display: flex;',
+'            flex-direction: column;',
+'            align-items: center;',
+'            justify-content: center;',
+'            overflow: hidden;',
+'        }',
+'        #canvas-stage {',
+'            flex: 1;',
+'            width: 100%;',
+'            min-height: 0;',
+'            display: flex;',
+'            align-items: center;',
+'            justify-content: center;',
+'            padding: 8px;',
+'        }',
+'        canvas#casic-main-canvas {',
+'            background-color: #ffffff;',
+'            display: block;',
+'            image-rendering: pixelated;',
+'            box-shadow: 0 6px 24px rgba(0, 0, 0, 0.6);',
+'        }',
+'        pre#casic-stdout-box {',
+'            display: none;',
+'            width: 100%;',
+'            max-height: 30vh;',
+'            margin: 0;',
+'            padding: 10px 14px;',
+'            background-color: #141414;',
+'            border-top: 1px solid #3c3c3c;',
+'            color: #d4d4d4;',
+'            font-size: 14px;',
+'            line-height: 1.45;',
+'            white-space: pre-wrap;',
+'            word-break: break-all;',
+'            overflow-y: auto;',
+'        }',
+'    </style>',
+'</head>',
+'<body>',
+'    <div id="canvas-stage">',
+'        <canvas id="casic-main-canvas" width="480" height="360"></canvas>',
+'    </div>',
+'    <pre id="casic-stdout-box"></pre>',
+'    <script>',
+'    window._fitCasicCanvas = function() {',
+'        const c = document.getElementById("casic-main-canvas");',
+'        const stage = document.getElementById("canvas-stage");',
+'        if (!c || !stage) return;',
+'        const availW = Math.max(1, stage.clientWidth - 16);',
+'        const availH = Math.max(1, stage.clientHeight - 16);',
+'        const cW = Math.max(1, c.width || 480);',
+'        const cH = Math.max(1, c.height || 360);',
+'        const scale = Math.min(availW / cW, availH / cH);',
+'        c.style.width = Math.max(1, Math.floor(cW * scale)) + "px";',
+'        c.style.height = Math.max(1, Math.floor(cH * scale)) + "px";',
+'    };',
+'    window.addEventListener("resize", window._fitCasicCanvas);',
+'    window.addEventListener("DOMContentLoaded", window._fitCasicCanvas);',
+'',
+jsCode,
+'    <\/script>',
+'</body>',
+'</html>'
+    ].join('\n');
+}
+
+function transpileCasicToJs(includeRuntime, exportAsHtml) {
     const funcCodeEl = document.getElementById('func-code');
     const mainCodeEl = document.getElementById('code');
     const inputEl = document.getElementById('input-data');
@@ -3530,8 +3670,10 @@ function transpileCasicToJs(includeRuntime) {
     }
 
     const sections = [];
+    const shouldIncludeRt = includeRuntime || exportAsHtml;
+    const shouldIncludeGame = ctx.needsGameRuntime || exportAsHtml;
 
-    if (includeRuntime) {
+    if (shouldIncludeRt) {
         const importedTextsMap = {};
         if (typeof casicAssets !== 'undefined' && casicAssets.texts) {
             Object.keys(casicAssets.texts).forEach(function(k) {
@@ -3541,11 +3683,11 @@ function transpileCasicToJs(includeRuntime) {
             });
         }
         const initIn = inputEl ? String(inputEl.value).split('\r\n').join('\n') : '';
-        sections.push(buildStandaloneRuntimeJsCode(initIn, importedTextsMap, ctx.needsGameRuntime, ctx.usedBuiltins));
+        sections.push(buildStandaloneRuntimeJsCode(initIn, importedTextsMap, shouldIncludeGame, ctx.usedBuiltins));
     }
 
     const modeComment = ctx.isAsyncMode ? 'Async Mode' : 'Sync Mode';
-    const rtComment = ctx.needsGameRuntime ? 'Full Game/Gfx Runtime' : 'Slim AtCoder Runtime';
+    const rtComment = shouldIncludeGame ? 'Full Game/Gfx Runtime' : 'Slim AtCoder Runtime';
     sections.push('// ==========================================');
     sections.push('// Transpiled CASIC Code [' + modeComment + ' / ' + rtComment + ']');
     sections.push('// ==========================================');
@@ -3572,28 +3714,47 @@ function transpileCasicToJs(includeRuntime) {
         '_casic_main();'
     ].join('\n'));
 
+    const rawJsCode = sections.join('\n\n');
+    const finalCode = exportAsHtml ? buildStandaloneHtmlDocument(rawJsCode) : rawJsCode;
+
     return {
-        code: sections.join('\n\n'),
+        code: finalCode,
         isAsyncMode: ctx.isAsyncMode,
-        needsGameRuntime: ctx.needsGameRuntime
+        needsGameRuntime: shouldIncludeGame,
+        isHtml: Boolean(exportAsHtml)
     };
 }
 
 function refreshTranspiledJsUI() {
     const outEl = document.getElementById('js-transpile-output');
-    const chkEl = document.getElementById('js-include-runtime');
+    const chkRtEl = document.getElementById('js-include-runtime');
+    const chkHtmlEl = document.getElementById('js-export-html');
+    const dlBtn = document.getElementById('btn-download-transpiled');
     const statusEl = document.getElementById('js-transpile-status');
     if (!outEl) return;
 
     try {
-        const includeRuntime = chkEl ? chkEl.checked : true;
-        const res = transpileCasicToJs(includeRuntime);
+        const exportHtml = chkHtmlEl ? chkHtmlEl.checked : false;
+        if (chkRtEl) {
+            if (exportHtml) {
+                chkRtEl.checked = true;
+                chkRtEl.disabled = true;
+            } else {
+                chkRtEl.disabled = false;
+            }
+        }
+        if (dlBtn) {
+            dlBtn.textContent = exportHtml ? '💾 .html保存' : '💾 .js保存';
+        }
+
+        const includeRuntime = chkRtEl ? chkRtEl.checked : true;
+        const res = transpileCasicToJs(includeRuntime, exportHtml);
         outEl.value = res.code;
         if (statusEl) {
             statusEl.style.color = '#4ec9b0';
+            const fmtBadge = res.isHtml ? 'HTML単体' : (res.needsGameRuntime ? 'フルJS' : '軽量JS');
             const modeBadge = res.isAsyncMode ? '非同期(async)' : '同期(sync)';
-            const rtBadge = res.needsGameRuntime ? 'フルランタイム' : '軽量ランタイム';
-            statusEl.textContent = '✓ 変換完了 [' + modeBadge + ' / ' + rtBadge + ' / ' + res.code.split('\n').length + '行]';
+            statusEl.textContent = '✓ 変換完了 [' + fmtBadge + ' / ' + modeBadge + ' / ' + res.code.split('\n').length + '行]';
         }
     } catch (e) {
         outEl.value = '// [トランスコンパイル エラー]\n// ' + e.message;
@@ -3624,12 +3785,17 @@ function copyTranspiledJs() {
 
 function downloadTranspiledJs() {
     const outEl = document.getElementById('js-transpile-output');
+    const chkHtmlEl = document.getElementById('js-export-html');
     if (!outEl) return;
-    const blob = new Blob([outEl.value], { type: 'text/javascript;charset=utf-8' });
+    const isHtml = chkHtmlEl ? chkHtmlEl.checked : false;
+    const mimeType = isHtml ? 'text/html;charset=utf-8' : 'text/javascript;charset=utf-8';
+    const fileName = isHtml ? 'casic-app.html' : 'casic-program.js';
+
+    const blob = new Blob([outEl.value], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'casic-program.js';
+    a.download = fileName;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

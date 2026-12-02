@@ -489,7 +489,6 @@ function tokenizeExpression(exprStr) {
                 end++;
             }
             const numStr = exprStr.slice(i, end);
-            // 15桁以下の安全な整数リテラルは直接 JS の number 型としてトークン化
             const tokenVal = (!hasDot && !hasBigSuffix && isCanonicalSafeIntString(numStr))
                 ? Number(numStr)
                 : numStr;
@@ -550,20 +549,46 @@ function tokenizeExpression(exprStr) {
 function evalIndexToInt(nodeResult, defaultVal) {
     if (!nodeResult) return defaultVal;
     const v = nodeResult.value;
-    if (typeof v === 'number') return Math.trunc(v);
+    if (typeof v === 'number') return v | 0;
     return Math.trunc(toCasicNum(v));
 }
 
+// ASCII / 非サロゲート文字列の高速パス付き文字列スライス（Array.from 回避）
 function applyStringBraceSlice(targetStr, startRes, endRes, hasColon) {
-    const chars = Array.from(toDisplayString(targetStr));
+    const s = toDisplayString(targetStr);
+    const sLen = s.length;
+    if (sLen === 0) return "";
+
+    if (!hasSurrogatePair(s)) {
+        if (!hasColon) {
+            let idx = evalIndexToInt(startRes, 1);
+            if (idx < 0) idx = sLen + 1 + idx;
+            if (idx < 1 || idx > sLen) return "";
+            const ch = s[idx - 1];
+            const c = ch.charCodeAt(0);
+            return (c >= 48 && c <= 57) ? (c - 48) : ch;
+        }
+        let rawStart = startRes ? evalIndexToInt(startRes, 1) : 1;
+        let rawEnd = endRes ? evalIndexToInt(endRes, sLen) : sLen;
+        if (rawStart < 0) rawStart = sLen + 1 + rawStart;
+        if (rawEnd < 0) rawEnd = sLen + 1 + rawEnd;
+
+        const sIdx = Math.max(1, rawStart);
+        const eIdx = Math.min(sLen, rawEnd);
+        if (sIdx > eIdx || sIdx > sLen || eIdx < 1) return "";
+        return s.slice(sIdx - 1, eIdx);
+    }
+
+    const chars = Array.from(s);
     const len = chars.length;
-    if (len === 0) return "";
 
     if (!hasColon) {
         let idx = evalIndexToInt(startRes, 1);
         if (idx < 0) idx = len + 1 + idx;
         if (idx < 1 || idx > len) return "";
-        return chars[idx - 1];
+        const ch = chars[idx - 1];
+        const c = ch.charCodeAt(0);
+        return (ch.length === 1 && c >= 48 && c <= 57) ? (c - 48) : ch;
     }
 
     let rawStart = startRes ? evalIndexToInt(startRes, 1) : 1;
@@ -579,7 +604,7 @@ function applyStringBraceSlice(targetStr, startRes, endRes, hasColon) {
 
 function applyArrayBracketAccess(arr, specs) {
     if (specs.type === 'empty') {
-        return cloneArrayDeep(arr);
+        return arr;
     }
     if (specs.type === 'slice') {
         const len = arr.length;
@@ -587,6 +612,13 @@ function applyArrayBracketAccess(arr, specs) {
         const eIdx = specs.end ? Math.min(len, evalIndexToInt(specs.end, len)) : len;
         if (sIdx > eIdx || sIdx > len || eIdx < 1) return [];
         return cloneArrayDeep(arr.slice(sIdx - 1, eIdx));
+    }
+    // 1次元配列アクセスの高速パス
+    if (specs.indices.length === 1) {
+        const idx = evalIndexToInt(specs.indices[0], 1);
+        if (idx < 1 || idx > arr.length) return "";
+        const elem = arr[idx - 1];
+        return Array.isArray(elem) ? cloneArrayDeep(elem) : elem;
     }
     let current = arr;
     for (let i = 0; i < specs.indices.length; i++) {
@@ -813,7 +845,7 @@ function parseAndEvaluateTokens(tokens) {
         if (matchPunc('}')) {
             if (targetNode.identName) {
                 const dictObj = getDict(targetNode.identName);
-                return { value: dictObj ? cloneDictDeep(dictObj) : {}, isTrueSpecial: false };
+                return { value: dictObj ? dictObj : {}, isTrueSpecial: false };
             }
             return { value: {}, isTrueSpecial: false };
         }
@@ -878,7 +910,8 @@ function parseAndEvaluateTokens(tokens) {
 
                 const baseArr = node.identName ? getArray(node.identName) : (Array.isArray(node.value) ? node.value : []);
                 if (matchPunc(']')) {
-                    node = { value: applyArrayBracketAccess(baseArr, { type: 'empty' }), isTrueSpecial: false };
+                    // 読み取り専用関数へ渡す際に無駄なクローンを避けるため直接参照を保持（代入時は setArray でクローンされる）
+                    node = { value: baseArr, isTrueSpecial: false };
                     continue;
                 }
 

@@ -78,7 +78,7 @@ function executeDueAfterTasksSync(dueTasks) {
             let steps = 0;
             while (lineIdx >= 0 && lineIdx < bodyLines.length) {
                 steps++;
-                if (steps > 100000) throw new Error('after予約タスク内の実行ステップ数が上限を超えました');
+                if (!state.isGameMode && steps > 100000) throw new Error('after予約タスク内の実行ステップ数が上限を超えました');
                 const stepRes = executeLineWithControlFlowSync(lineIdx, bodyLines, offset, labelScan.labels, cfStructure, evalBranchFlag);
                 totalOut += stepRes.output;
                 if (stepRes.errors && stepRes.errors.length > 0) throw new Error(stepRes.errors[0]);
@@ -114,7 +114,7 @@ async function executeDueAfterTasksAsync(dueTasks) {
                 checkAbort();
                 steps++;
                 if (steps % 50 === 0) await sleepAsync(0);
-                if (steps > 100000) throw new Error('after予約タスク内の実行ステップ数が上限を超えました');
+                if (!state.isGameMode && steps > 100000) throw new Error('after予約タスク内の実行ステップ数が上限を超えました');
                 const stepRes = await executeLineWithControlFlowAsync(lineIdx, bodyLines, offset, labelScan.labels, cfStructure, evalBranchFlag);
                 totalOut += stepRes.output;
                 if (stepRes.errors && stepRes.errors.length > 0) throw new Error(stepRes.errors[0]);
@@ -158,7 +158,7 @@ function executeStatementSync(stmtRaw, lineNum) {
     if (trimmed === '') return { output: '', error: null, action: null };
 
     state.totalSteps++;
-    if (state.totalSteps > 200000) {
+    if (!state.isGameMode && state.totalSteps > 200000) {
         return { output: '', error: '[Line ' + lineNum + '] 実行ステップ数が上限を超えました', action: { type: 'fin' } };
     }
 
@@ -325,7 +325,7 @@ function executeStatementSync(stmtRaw, lineNum) {
             let loopCounter = 0;
             while (true) {
                 loopCounter++;
-                if (loopCounter > 10000) return { output: totalOut, error: '[Line ' + lineNum + '] 無限ループの可能性があります', action: null };
+                if (!state.isGameMode && loopCounter > 10000) return { output: totalOut, error: '[Line ' + lineNum + '] 無限ループの可能性があります', action: null };
                 const condVal = evaluateExpression(paren.inside);
                 totalOut += flushFunctionOutput('');
                 if (!isCasicTruthy(condVal)) break;
@@ -566,7 +566,7 @@ function invokeUserDefinedFunction(funcDef, argResults) {
 
         while (lineIdx >= 0 && lineIdx < bodyLines.length) {
             steps++;
-            if (steps > MAX_FUNC_STEPS) {
+            if (!state.isGameMode && steps > MAX_FUNC_STEPS) {
                 throw new Error('関数 "' + funcDef.name + '" 内の実行ステップ数が上限を超えました');
             }
 
@@ -648,7 +648,7 @@ async function invokeUserDefinedFunctionAsync(funcDef, argResults) {
             checkAbort();
             steps++;
             if (steps % 50 === 0) await sleepAsync(0);
-            if (steps > MAX_FUNC_STEPS) {
+            if (!state.isGameMode && steps > MAX_FUNC_STEPS) {
                 throw new Error('関数 "' + funcDef.name + '" 内の実行ステップ数が上限を超えました');
             }
 
@@ -789,7 +789,7 @@ async function executeStatementAsync(stmtRaw, lineNum) {
     if (rawTrimmed === '') return { output: '', error: null, action: null };
 
     state.totalSteps++;
-    if (state.totalSteps > 200000) {
+    if (!state.isGameMode && state.totalSteps > 200000) {
         return {
             output: '',
             error: '[Line ' + lineNum + '] 実行ステップ数が上限を超えたため強制終了しました（無限ループの可能性があります）',
@@ -1534,7 +1534,7 @@ async function runMainCodeSessionAsync(options) {
     const maxSteps = (typeof opts.maxSteps === 'number') ? opts.maxSteps : 100000;
     let stepsExecuted = 0;
 
-    while (state.pc >= 0 && state.pc <= endLineIdx && state.pc < lines.length && stepsExecuted < maxSteps) {
+    while (state.pc >= 0 && state.pc <= endLineIdx && state.pc < lines.length && ((state.isGameMode && !state.isStepMode) || stepsExecuted < maxSteps)) {
         checkAbort();
         stepsExecuted++;
         
@@ -1567,7 +1567,7 @@ async function runMainCodeSessionAsync(options) {
         }
     }
 
-    if (stepsExecuted >= 100000 && maxSteps >= 100000 && state.pc <= endLineIdx && state.pc < lines.length && !state.isStopped) {
+    if (!state.isGameMode && stepsExecuted >= 100000 && maxSteps >= 100000 && state.pc <= endLineIdx && state.pc < lines.length && !state.isStopped) {
         allErrors.push('[Line ' + (state.pc + 1) + '] 実行ステップ数が上限(100000回)を超えたため停止しました（無限ループの可能性があります）');
     }
 
@@ -1712,7 +1712,7 @@ async function executeCasicCodeAsync(rawCode, startLineOffset = 1, isSubOrCmd = 
             await sleepAsync(0);
         }
 
-        if (transitions > MAX_LINE_TRANSITIONS) {
+        if (!state.isGameMode && transitions > MAX_LINE_TRANSITIONS) {
             const lineNum = startLineOffset + lineIdx;
             allErrors.push('[Line ' + lineNum + '] 実行ステップ数が上限(' + MAX_LINE_TRANSITIONS + '回)を超えたため停止しました（無限ループの可能性があります）');
             break;

@@ -39,6 +39,26 @@ function abortCurrentExecution() {
     }
 }
 
+// ブラウザのネイティブ Undo (Ctrl+Z) 履歴を壊さずに textarea の範囲を置換・挿入するヘルパー
+function replaceEditorRangeWithUndo(textarea, start, end, insertStr, newSelStart, newSelEnd, docRef) {
+    const doc = docRef || document;
+    textarea.focus();
+    textarea.setSelectionRange(start, end);
+    let ok = false;
+    try {
+        ok = doc.execCommand('insertText', false, insertStr);
+    } catch (e) {
+        ok = false;
+    }
+    if (!ok) {
+        const val = textarea.value;
+        textarea.value = val.substring(0, start) + insertStr + val.substring(end);
+    }
+    const finalStart = (typeof newSelStart === 'number') ? newSelStart : (start + insertStr.length);
+    const finalEnd = (typeof newSelEnd === 'number') ? newSelEnd : finalStart;
+    textarea.setSelectionRange(finalStart, finalEnd);
+}
+
 // ==========================================
 // 0. 仮想タブ切り替え制御 ＆ Code全画面表示切替
 // ==========================================
@@ -387,16 +407,12 @@ function replaceSingleMatch(editorId) {
 
     if (targetStart === -1) return;
 
-    textarea.value = text.slice(0, targetStart) + replacement + text.slice(targetStart + needle.length);
     const afterReplacePos = targetStart + replacement.length;
+    replaceEditorRangeWithUndo(textarea, targetStart, targetStart + needle.length, replacement, afterReplacePos, afterReplacePos);
 
     const nextIdx = textarea.value.indexOf(needle, afterReplacePos);
-    textarea.focus();
     if (nextIdx !== -1) {
-        textarea.selectionStart = nextIdx;
-        textarea.selectionEnd = nextIdx + needle.length;
-    } else {
-        textarea.selectionStart = textarea.selectionEnd = afterReplacePos;
+        textarea.setSelectionRange(nextIdx, nextIdx + needle.length);
     }
 
     onFindInputChanged(editorId);
@@ -418,7 +434,8 @@ function replaceAllMatches(editorId) {
 
     if (text.indexOf(needle) === -1) return;
 
-    textarea.value = text.split(needle).join(replacement);
+    const newText = text.split(needle).join(replacement);
+    replaceEditorRangeWithUndo(textarea, 0, text.length, newText, newText.length, newText.length);
     onFindInputChanged(editorId);
     if (editorId === 'func-code') syncMainFunctions();
     if (editorId === 'code' && typeof syncPopupCode === 'function') syncPopupCode();
@@ -519,7 +536,7 @@ function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
         const parsedFun = parseFunHeader(stmt.slice(4));
         if (!parsedFun.error) {
             funcSet.add(parsedFun.funcNameLower);
-            parsedFun.params.forEach(function(p) { varMap.set(p, p); });
+            parsedFun.params.forEach(function(p) { varMap.set(toCasicKey(p), p); });
             if (parsedFun.inlineCode) {
                 extractSymbolsFromStatement(parsedFun.inlineCode, varMap, funcSet);
             }
@@ -539,7 +556,7 @@ function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
                 const parts = splitTopLevelComma(paren.inside);
                 if (parts.length === 2 && isValidVarIdentifier(parts[0])) {
                     const vName = cleanText(parts[0]);
-                    varMap.set(vName.toLowerCase(), vName);
+                    varMap.set(toCasicKey(vName), vName);
                 }
                 if (paren.after) {
                     extractSymbolsFromStatement(paren.after, varMap, funcSet);
@@ -567,7 +584,7 @@ function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
             for (let wIdx = 0; wIdx < watchTargets.length; wIdx++) {
                 const vName = cleanText(watchTargets[wIdx]);
                 if (isValidVarIdentifier(vName)) {
-                    varMap.set(vName.toLowerCase(), vName);
+                    varMap.set(toCasicKey(vName), vName);
                 }
             }
             return;
@@ -579,10 +596,10 @@ function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
             for (let tIdx = 0; tIdx < inTargets.length; tIdx++) {
                 const spec = parseArrayTargetSpec(inTargets[tIdx]);
                 if (spec.hasExplicitBrackets && isValidVarIdentifier(spec.name)) {
-                    varMap.set(spec.name.toLowerCase() + '[]', spec.name + '[]');
+                    varMap.set(toCasicKey(spec.name) + '[]', spec.name + '[]');
                 } else if (isValidVarIdentifier(inTargets[tIdx])) {
                     const vName = cleanText(inTargets[tIdx]);
-                    varMap.set(vName.toLowerCase(), vName);
+                    varMap.set(toCasicKey(vName), vName);
                 }
             }
             return;
@@ -592,7 +609,7 @@ function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
             const parsedChar = parseCommandOptionAndTarget(restAfterCmd);
             const vName = cleanText(parsedChar.targetStr);
             if (isValidVarIdentifier(vName)) {
-                varMap.set(vName.toLowerCase(), vName);
+                varMap.set(toCasicKey(vName), vName);
             }
             return;
         }
@@ -602,15 +619,15 @@ function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
         let i = 1;
         while (i < stmt.length && isIdentPartChar(stmt[i])) i++;
         const ident = stmt.slice(0, i);
-        const lowerIdent = ident.toLowerCase();
-        if (!COMMAND_KEYWORDS.has(lowerIdent)) {
+        const keyIdent = toCasicKey(ident);
+        if (!COMMAND_KEYWORDS.has(keyIdent)) {
             const rest = cleanText(stmt.slice(i));
             if (rest.startsWith('[]') || (rest.startsWith('[') && !isKnownDictNameSafe(ident))) {
-                varMap.set(lowerIdent + '[]', ident + '[]');
+                varMap.set(keyIdent + '[]', ident + '[]');
             } else if (rest.startsWith('{}')) {
-                varMap.set(lowerIdent + '{}', ident + '{}');
+                varMap.set(keyIdent + '{}', ident + '{}');
             } else if (matchAssignmentOp(rest) !== null) {
-                varMap.set(lowerIdent, ident);
+                varMap.set(keyIdent, ident);
             }
         }
     }
@@ -626,10 +643,10 @@ function collectCodeSymbols() {
         varMap.set('mouse_x', 'mouse_x');
         varMap.set('mouse_y', 'mouse_y');
         varMap.set('mouse_wheel', 'mouse_wheel');
-        Object.keys(state.vars).forEach(function(k) { varMap.set(k.toLowerCase(), k); });
-        Object.keys(state.arrays).forEach(function(k) { varMap.set(k.toLowerCase() + '[]', k + '[]'); });
-        Object.keys(state.dicts).forEach(function(k) { varMap.set(k.toLowerCase() + '{}', k + '{}'); });
-        Object.keys(state.functions).forEach(function(k) { funcSet.add(k.toLowerCase()); });
+        Object.keys(state.vars).forEach(function(k) { varMap.set(toCasicKey(k), k); });
+        Object.keys(state.arrays).forEach(function(k) { varMap.set(toCasicKey(k) + '[]', k + '[]'); });
+        Object.keys(state.dicts).forEach(function(k) { varMap.set(toCasicKey(k) + '{}', k + '{}'); });
+        Object.keys(state.functions).forEach(function(k) { funcSet.add(toCasicKey(k)); });
 
         const editorIds = ['func-code', 'code', 'sub-code1', 'sub-code2'];
         for (let eIdx = 0; eIdx < editorIds.length; eIdx++) {
@@ -745,8 +762,8 @@ function analyzeCursorSuggestContext(text, cursorPos) {
 }
 
 function buildSuggestionsList(prefix, contextType) {
-    const pLower = String(prefix || '').toLowerCase();
-    if (pLower === '') return [];
+    const pKey = toCasicKey(prefix || '');
+    if (pKey === '') return [];
 
     const rawItems = [];
     const symbols = collectCodeSymbols();
@@ -763,9 +780,9 @@ function buildSuggestionsList(prefix, contextType) {
             });
         });
 
-        symbols.varMap.forEach(function(origName, lowerKey) {
-            if (lowerKey === 'true' || lowerKey === 'false' || lowerKey === 'mouse_x' || lowerKey === 'mouse_y' || lowerKey === 'mouse_wheel') return;
-            const pureKey = lowerKey.replace(/\[\]$/, '').replace(/\{\}$/, '');
+        symbols.varMap.forEach(function(origName, mapKey) {
+            if (mapKey === 'true' || mapKey === 'false' || mapKey === 'mouse_x' || mapKey === 'mouse_y' || mapKey === 'mouse_wheel') return;
+            const pureKey = mapKey.replace(/\[\]$/, '').replace(/\{\}$/, '');
             if (COMMAND_KEYWORDS.has(pureKey)) return;
             rawItems.push({
                 key: pureKey,
@@ -782,7 +799,7 @@ function buildSuggestionsList(prefix, contextType) {
 
         allFuncs.forEach(function(fn) {
             rawItems.push({
-                key: fn.toLowerCase(),
+                key: toCasicKey(fn),
                 display: '[f]' + fn + '()',
                 insertText: fn + '()',
                 isFunc: true,
@@ -791,8 +808,8 @@ function buildSuggestionsList(prefix, contextType) {
             });
         });
 
-        symbols.varMap.forEach(function(origName, lowerKey) {
-            const pureKey = lowerKey.replace(/\[\]$/, '').replace(/\{\}$/, '');
+        symbols.varMap.forEach(function(origName, mapKey) {
+            const pureKey = mapKey.replace(/\[\]$/, '').replace(/\{\}$/, '');
             rawItems.push({
                 key: pureKey,
                 display: '[v]' + origName,
@@ -809,9 +826,9 @@ function buildSuggestionsList(prefix, contextType) {
 
     for (let i = 0; i < rawItems.length; i++) {
         const item = rawItems[i];
-        if (item.key.indexOf(pLower) === 0) {
+        if (item.key.indexOf(pKey) === 0) {
             prefixMatches.push(item);
-        } else if (item.key.indexOf(pLower) > 0) {
+        } else if (item.key.indexOf(pKey) > 0) {
             substringMatches.push(item);
         }
     }
@@ -911,14 +928,14 @@ function applySuggestionByIndex(textarea, index, updateEditorCallback) {
     const savedScrollTop = editorBody ? editorBody.scrollTop : 0;
     const savedScrollLeft = editorBody ? editorBody.scrollLeft : 0;
 
-    textarea.value = val.slice(0, start) + insertStr + afterText;
     const newEnd = start + insertStr.length;
+    const caretPos = placeCursorInsideParen ? (newEnd - 1) : newEnd;
 
-    if (placeCursorInsideParen) {
-        textarea.selectionStart = textarea.selectionEnd = newEnd - 1;
-    } else {
-        textarea.selectionStart = textarea.selectionEnd = newEnd;
-    }
+    suggestState.replaceEnd = newEnd;
+    suggestState.selectedIndex = index;
+    suggestState.isCycling = true;
+
+    replaceEditorRangeWithUndo(textarea, start, end, insertStr, caretPos, caretPos);
 
     suggestState.replaceEnd = newEnd;
     suggestState.selectedIndex = index;
@@ -1138,7 +1155,7 @@ function highlightCasic(text, cursorPos = -1) {
                 let end = i + 1;
                 while (end < line.length && isIdentPartChar(line[end])) end++;
                 const word = line.slice(i, end);
-                const lower = word.toLowerCase();
+                const lower = toCasicKey(word);
 
                 const restAfterWord = cleanText(line.slice(end));
                 const isFollowedByAssign = matchAssignmentOp(restAfterWord) !== null || restAfterWord.startsWith('[') || restAfterWord.startsWith('{');
@@ -1364,7 +1381,9 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
     }
 
     textarea.addEventListener('input', function() {
-        resetSuggestCycle();
+        if (!suggestState.isCycling) {
+            resetSuggestCycle();
+        }
         if (isFuncEditor) {
             syncMainFunctions();
         }
@@ -1373,7 +1392,9 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
             syncPopupCode();
         }
         scrollCaretIntoView(textarea);
-        updateSuggestionsForEditor(textarea);
+        if (!suggestState.isCycling) {
+            updateSuggestionsForEditor(textarea);
+        }
     });
 
     textarea.addEventListener('click', function() {
@@ -1419,6 +1440,21 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
     });
 
     textarea.addEventListener('keydown', function(e) {
+        // Alt + アルファベット（Shift + Alt で大文字ギリシャ文字）を isComposing より前に最優先で判定
+        const greekCh = getGreekCharFromKeyEvent(e);
+        if (greekCh !== null) {
+            e.preventDefault();
+            resetSuggestCycle();
+            const self = this;
+            applyValueEditAndScroll(function() {
+                const start = self.selectionStart;
+                const end = self.selectionEnd;
+                replaceEditorRangeWithUndo(self, start, end, greekCh, start + greekCh.length, start + greekCh.length);
+            });
+            updateSuggestionsForEditor(this);
+            return;
+        }
+
         if (e.isComposing) return;
 
         if (e.key === 'Escape' && isMain) {
@@ -1470,9 +1506,7 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
                 applyValueEditAndScroll(function() {
                     const start = self.selectionStart;
                     const end = self.selectionEnd;
-                    const val = self.value;
-                    self.value = val.substring(0, start) + indentSpaces + val.substring(end);
-                    self.selectionStart = self.selectionEnd = start + indentSpaces.length;
+                    replaceEditorRangeWithUndo(self, start, end, indentSpaces, start + indentSpaces.length, start + indentSpaces.length);
                 });
                 return;
             }
@@ -1519,8 +1553,7 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
                 }
 
                 const insertText = '\n' + currentIndent + extraIndent;
-                self.value = val.substring(0, start) + insertText + val.substring(end);
-                self.selectionStart = self.selectionEnd = start + insertText.length;
+                replaceEditorRangeWithUndo(self, start, end, insertText, start + insertText.length, start + insertText.length);
             });
             updateSuggestionsForEditor(this);
             return;
@@ -1532,11 +1565,8 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
             applyValueEditAndScroll(function() {
                 const start = self.selectionStart;
                 const end = self.selectionEnd;
-                const val = self.value;
-                const selected = val.substring(start, end);
-                self.value = val.substring(0, start) + '(' + selected + ')' + val.substring(end);
-                self.selectionStart = start + 1;
-                self.selectionEnd = end + 1;
+                const selected = self.value.substring(start, end);
+                replaceEditorRangeWithUndo(self, start, end, '(' + selected + ')', start + 1, end + 1);
             });
             updateSuggestionsForEditor(this);
             return;
@@ -1548,11 +1578,8 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
             applyValueEditAndScroll(function() {
                 const start = self.selectionStart;
                 const end = self.selectionEnd;
-                const val = self.value;
-                const selected = val.substring(start, end);
-                self.value = val.substring(0, start) + '[' + selected + ']' + val.substring(end);
-                self.selectionStart = start + 1;
-                self.selectionEnd = end + 1;
+                const selected = self.value.substring(start, end);
+                replaceEditorRangeWithUndo(self, start, end, '[' + selected + ']', start + 1, end + 1);
             });
             updateSuggestionsForEditor(this);
             return;
@@ -1565,11 +1592,8 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
             applyValueEditAndScroll(function() {
                 const start = self.selectionStart;
                 const end = self.selectionEnd;
-                const val = self.value;
-                const selected = val.substring(start, end);
-                self.value = val.substring(0, start) + q + selected + q + val.substring(end);
-                self.selectionStart = start + 1;
-                self.selectionEnd = end + 1;
+                const selected = self.value.substring(start, end);
+                replaceEditorRangeWithUndo(self, start, end, q + selected + q, start + 1, end + 1);
             });
             updateSuggestionsForEditor(this);
             return;
@@ -1825,6 +1849,7 @@ async function runMainAsync() {
 
     try {
         resetEngine();
+        state.isAborting = false;
         state.isStepMode = false;
         const funcErrs = syncMainFunctions();
         const code = document.getElementById('code').value;
@@ -1834,6 +1859,7 @@ async function runMainAsync() {
     } catch (e) {
         appendCmdlineMessages(['実行エラー: ' + e.message], []);
     } finally {
+        state.isAborting = false;
         isExecutionRunning = false;
         setExecutionUIMode(false);
     }
@@ -1848,6 +1874,9 @@ async function stepMainAsync() {
     setExecutionUIMode(true);
 
     try {
+        state.isAborting = false;
+        state.totalSteps = 0;
+        state.asyncTempVars = {};
         const funcErrs = syncMainFunctions();
         const lines = getMainCodeLinesArray();
         if (state.pc >= lines.length || state.pc < 0) {
@@ -1866,6 +1895,7 @@ async function stepMainAsync() {
     } catch (e) {
         appendCmdlineMessages(['ステップ実行エラー: ' + e.message], []);
     } finally {
+        state.isAborting = false;
         isExecutionRunning = false;
         setExecutionUIMode(false);
     }
@@ -1880,11 +1910,12 @@ async function runClickedLineAsync(lineIdx) {
     setExecutionUIMode(true);
 
     try {
+        state.isAborting = false;
+        state.totalSteps = 0;
+        state.asyncTempVars = {};
         const funcErrs = syncMainFunctions();
         const lines = getMainCodeLinesArray();
         if (lineIdx < 0 || lineIdx >= lines.length) {
-            isExecutionRunning = false;
-            setExecutionUIMode(false);
             return;
         }
         state.pc = lineIdx;
@@ -1903,6 +1934,7 @@ async function runClickedLineAsync(lineIdx) {
     } catch (e) {
         appendCmdlineMessages(['行実行エラー: ' + e.message], []);
     } finally {
+        state.isAborting = false;
         isExecutionRunning = false;
         setExecutionUIMode(false);
     }
@@ -1917,6 +1949,10 @@ async function runSubAsync(num) {
     setExecutionUIMode(true);
 
     try {
+        state.isAborting = false;
+        state.totalSteps = 0;
+        state.asyncTempVars = {};
+        state.isStepMode = false;
         const funcErrs = syncMainFunctions();
         const subEl = document.getElementById('sub-code' + num);
         if (!subEl) return;
@@ -1927,6 +1963,7 @@ async function runSubAsync(num) {
     } catch (e) {
         appendCmdlineMessages(['サブ実行エラー: ' + e.message], []);
     } finally {
+        state.isAborting = false;
         isExecutionRunning = false;
         setExecutionUIMode(false);
     }
@@ -1944,6 +1981,10 @@ async function executeCommandLineStringAsync(cmdText) {
     setExecutionUIMode(true);
 
     try {
+        state.isAborting = false;
+        state.totalSteps = 0;
+        state.asyncTempVars = {};
+        state.isStepMode = false;
         const funcErrs = syncMainFunctions();
         const res = await executeCasicCodeAsync(cmdText, 1, true);
         appendOutputAndErrors(res.output, funcErrs.concat(res.errors), false, 'Cmd', res.warnings, trimmed);
@@ -1951,6 +1992,7 @@ async function executeCommandLineStringAsync(cmdText) {
     } catch (e) {
         appendCmdlineMessages(['コマンドライン実行エラー: ' + e.message], []);
     } finally {
+        state.isAborting = false;
         isExecutionRunning = false;
         setExecutionUIMode(false);
     }

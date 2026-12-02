@@ -19,7 +19,6 @@ const popupFontSizes = {
     cmdline: 15
 };
 
-// Output別窓のページネーション状態（1ページあたり5,000文字）
 const OUTPUT_PAGE_SIZE = 5000;
 const outputPagination = {
     currentPage: 1,
@@ -176,12 +175,12 @@ function openPopupWindow(type) {
         const cW = (typeof casicCanvas !== 'undefined') ? casicCanvas.getWidth() : 480;
         const cH = (typeof casicCanvas !== 'undefined') ? casicCanvas.getHeight() : 360;
         bodyContentHtml =
-            '<div style="flex:1; display:flex; align-items:center; justify-content:center; background:#1e1e1e; overflow:hidden;">' +
-            '<canvas id="popup-canvas" width="' + cW + '" height="' + cH + '" style="background:#fff; width:100%; height:100%; object-fit:contain; image-rendering:pixelated;"></canvas>' +
+            '<div id="popup-canvas-wrap" style="flex:1; width:100%; height:100%; display:flex; align-items:center; justify-content:center; background:#1e1e1e; overflow:hidden;">' +
+            '<canvas id="popup-canvas" width="' + cW + '" height="' + cH + '" style="background:#ffffff; display:block; image-rendering:pixelated;"></canvas>' +
             '</div>';
     }
 
-    const hideToolbarCSS = (type === 'canvas') ? '.toolbar { display: none !important; }' : '';
+    const hideToolbarCSS = (type === 'canvas') ? '.toolbar { display: none !important; } body { padding: 0 !important; background-color: #1e1e1e; }' : '';
 
     const htmlDoc =
         '<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8">' +
@@ -266,7 +265,13 @@ function openPopupWindow(type) {
     win.document.write(htmlDoc);
     win.document.close();
 
-    // Canvasポップアップの場合はフォント調整リスナー不要なのでスキップ
+    // 別窓側にも Alt+Shift ギリシャ文字入力のモディファイアラッチをバインド
+    if (typeof updateGreekModifierOnKeyDown === 'function') {
+        win.addEventListener('keydown', updateGreekModifierOnKeyDown, true);
+        win.addEventListener('keyup', updateGreekModifierOnKeyUp, true);
+        win.addEventListener('blur', resetGreekModifierState);
+    }
+
     if (type !== 'canvas') {
         const slider = win.document.getElementById('font-slider');
         const decBtn = win.document.getElementById('btn-font-dec');
@@ -292,6 +297,10 @@ function openPopupWindow(type) {
         slider.addEventListener('input', function() { applyFontSize(slider.value); });
         decBtn.addEventListener('click', function() { applyFontSize(popupFontSizes[type] - 2); });
         incBtn.addEventListener('click', function() { applyFontSize(popupFontSizes[type] + 2); });
+    } else {
+        win.addEventListener('resize', function() {
+            fitPopupCanvasAspect(win);
+        });
     }
 
     const chkWrap = win.document.getElementById('chk-wrap');
@@ -385,7 +394,22 @@ function openPopupWindow(type) {
             popupCodeArea.addEventListener('click', win.updatePopupCodeLayout);
             popupCodeArea.addEventListener('keyup', win.updatePopupCodeLayout);
             popupCodeArea.addEventListener('keydown', function(e) {
+                // Alt + アルファベットでギリシャ文字入力 (Shift + Alt で大文字) を isComposing より前に判定
+                if (typeof getGreekCharFromKeyEvent === 'function') {
+                    const greekCh = getGreekCharFromKeyEvent(e);
+                    if (greekCh !== null) {
+                        e.preventDefault();
+                        const start = this.selectionStart;
+                        const end = this.selectionEnd;
+                        replaceEditorRangeWithUndo(this, start, end, greekCh, start + greekCh.length, start + greekCh.length, win.document);
+                        win.updatePopupCodeLayout();
+                        pushCodeToMain(false);
+                        return;
+                    }
+                }
+
                 if (e.isComposing) return;
+
                 if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                     e.preventDefault();
                     pushCodeToMain(true);
@@ -397,9 +421,7 @@ function openPopupWindow(type) {
                     const indentSpaces = ' '.repeat(spacesCount);
                     const start = this.selectionStart;
                     const end = this.selectionEnd;
-                    const val = this.value;
-                    this.value = val.substring(0, start) + indentSpaces + val.substring(end);
-                    this.selectionStart = this.selectionEnd = start + indentSpaces.length;
+                    replaceEditorRangeWithUndo(this, start, end, indentSpaces, start + indentSpaces.length, start + indentSpaces.length, win.document);
                     win.updatePopupCodeLayout();
                     pushCodeToMain(false);
                     return;
@@ -425,8 +447,7 @@ function openPopupWindow(type) {
                         extraIndent = ' '.repeat(spacesCount);
                     }
                     const insertText = '\n' + currentIndent + extraIndent;
-                    this.value = val.substring(0, start) + insertText + val.substring(end);
-                    this.selectionStart = this.selectionEnd = start + insertText.length;
+                    replaceEditorRangeWithUndo(this, start, end, insertText, start + insertText.length, start + insertText.length, win.document);
                     win.updatePopupCodeLayout();
                     pushCodeToMain(false);
                     return;
@@ -435,10 +456,8 @@ function openPopupWindow(type) {
                     e.preventDefault();
                     const start = this.selectionStart;
                     const end = this.selectionEnd;
-                    const val = this.value;
-                    this.value = val.substring(0, start) + '(' + val.substring(start, end) + ')' + val.substring(end);
-                    this.selectionStart = start + 1;
-                    this.selectionEnd = end + 1;
+                    const selected = this.value.substring(start, end);
+                    replaceEditorRangeWithUndo(this, start, end, '(' + selected + ')', start + 1, end + 1, win.document);
                     win.updatePopupCodeLayout();
                     pushCodeToMain(false);
                     return;
@@ -447,10 +466,8 @@ function openPopupWindow(type) {
                     e.preventDefault();
                     const start = this.selectionStart;
                     const end = this.selectionEnd;
-                    const val = this.value;
-                    this.value = val.substring(0, start) + '[' + val.substring(start, end) + ']' + val.substring(end);
-                    this.selectionStart = start + 1;
-                    this.selectionEnd = end + 1;
+                    const selected = this.value.substring(start, end);
+                    replaceEditorRangeWithUndo(this, start, end, '[' + selected + ']', start + 1, end + 1, win.document);
                     win.updatePopupCodeLayout();
                     pushCodeToMain(false);
                     return;
@@ -460,10 +477,8 @@ function openPopupWindow(type) {
                     const q = e.key;
                     const start = this.selectionStart;
                     const end = this.selectionEnd;
-                    const val = this.value;
-                    this.value = val.substring(0, start) + q + val.substring(start, end) + q + val.substring(end);
-                    this.selectionStart = start + 1;
-                    this.selectionEnd = end + 1;
+                    const selected = this.value.substring(start, end);
+                    replaceEditorRangeWithUndo(this, start, end, q + selected + q, start + 1, end + 1, win.document);
                     win.updatePopupCodeLayout();
                     pushCodeToMain(false);
                     return;
@@ -679,13 +694,32 @@ function syncPopupCmdline() {
     }
 }
 
-// Canvasのポップアップ同期関数
+function fitPopupCanvasAspect(win) {
+    if (!win || win.closed) return;
+    const popupCanvas = win.document.getElementById('popup-canvas');
+    const wrap = win.document.getElementById('popup-canvas-wrap');
+    if (!popupCanvas || !wrap) return;
+
+    const availW = Math.max(1, wrap.clientWidth);
+    const availH = Math.max(1, wrap.clientHeight);
+    const cW = Math.max(1, popupCanvas.width || 480);
+    const cH = Math.max(1, popupCanvas.height || 360);
+
+    const scale = Math.min(availW / cW, availH / cH);
+    const dispW = Math.max(1, Math.floor(cW * scale));
+    const dispH = Math.max(1, Math.floor(cH * scale));
+
+    popupCanvas.style.width = dispW + 'px';
+    popupCanvas.style.height = dispH + 'px';
+    popupCanvas.style.imageRendering = 'pixelated';
+}
+
 function syncPopupCanvas() {
     const win = popupWindows.canvas;
     if (!win || win.closed) return;
     const popupCanvas = win.document.getElementById('popup-canvas');
     if (!popupCanvas) return;
-    const ctx = popupCanvas.getContext('2d');
+    const ctx = popupCanvas.getContext('2d', { alpha: false });
     
     if (typeof casicCanvas !== 'undefined') {
         const offCanvas = casicCanvas.getOffscreenCanvas();
@@ -694,7 +728,8 @@ function syncPopupCanvas() {
                 popupCanvas.width = offCanvas.width;
                 popupCanvas.height = offCanvas.height;
             }
-            ctx.clearRect(0, 0, popupCanvas.width, popupCanvas.height);
+            fitPopupCanvasAspect(win);
+            ctx.imageSmoothingEnabled = false;
             ctx.drawImage(offCanvas, 0, 0);
         }
     }
