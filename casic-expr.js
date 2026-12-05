@@ -256,7 +256,7 @@ function extractParenHead(str) {
 }
 
 // ==========================================
-// 3. 式のトークナイザ & 再帰下降パーサ（処理順 1〜15）
+// 3. 式のトークナイザ & ASTプリコンパイラ（処理順 1〜15）
 // ==========================================
 
 function tokenizeExpression(exprStr) {
@@ -314,8 +314,9 @@ function tokenizeExpression(exprStr) {
             }
             const rawArrStr = exprStr.slice(i, end + 1);
             tokens.push({
-                type: 'ARRAY_LITERAL',
-                value: parseCasicArrayLiteralString(rawArrStr)
+                type: 'ARRAY_LITERAL_RAW',
+                raw: rawArrStr,
+                hasDollar: (rawArrStr.indexOf('$') !== -1)
             });
             i = end + 1;
             afterValue = true;
@@ -530,7 +531,7 @@ function tokenizeExpression(exprStr) {
                 continue;
             }
 
-            tokens.push({ type: 'IDENT', value: word });
+            tokens.push({ type: 'IDENT', value: word, normKey: lower });
             i = end;
             afterValue = true;
             continue;
@@ -601,41 +602,15 @@ function applyStringBraceSlice(targetStr, startRes, endRes, hasColon) {
     return chars.slice(sIdx - 1, eIdx).join('');
 }
 
-function applyArrayBracketAccess(arr, specs) {
-    if (specs.type === 'empty') {
-        return arr;
-    }
-    if (specs.type === 'slice') {
-        const len = arr.length;
-        const sIdx = specs.start ? Math.max(1, evalIndexToInt(specs.start, 1)) : 1;
-        const eIdx = specs.end ? Math.min(len, evalIndexToInt(specs.end, len)) : len;
-        if (sIdx > eIdx || sIdx > len || eIdx < 1) return [];
-        return cloneArrayDeep(arr.slice(sIdx - 1, eIdx));
-    }
-    if (specs.indices.length === 1) {
-        const idx = evalIndexToInt(specs.indices[0], 1);
-        if (idx < 1 || idx > arr.length) return "";
-        const elem = arr[idx - 1];
-        return Array.isArray(elem) ? cloneArrayDeep(elem) : elem;
-    }
-    let current = arr;
-    for (let i = 0; i < specs.indices.length; i++) {
-        if (!Array.isArray(current)) return "";
-        const idx = evalIndexToInt(specs.indices[i], 1);
-        if (idx < 1 || idx > current.length) return "";
-        current = current[idx - 1];
-    }
-    return Array.isArray(current) ? cloneArrayDeep(current) : current;
-}
-
 function resolveArgAsCollectionOrValue(argRes) {
     if (!argRes) return "";
     if (Array.isArray(argRes.value) || isPlainDictObject(argRes.value)) {
         return argRes.value;
     }
     if (argRes.identName && argRes.value === '') {
-        if (hasArray(argRes.identName)) return getArray(argRes.identName);
-        if (hasDict(argRes.identName)) return getDict(argRes.identName);
+        const k = argRes.normKey || toCasicKey(argRes.identName);
+        if (hasArrayByKey(k)) return getArrayByKey(k);
+        if (hasDictByKey(k)) return getDictByKey(k);
     }
     if (typeof argRes.value === 'number') return argRes.value;
     const s = String(argRes.value);
@@ -652,14 +627,21 @@ function resolveArgAsCollectionOrValue(argRes) {
 function resolveArgAsDict(argRes) {
     if (!argRes) return {};
     if (isPlainDictObject(argRes.value)) return argRes.value;
-    if (argRes.identName && hasDict(argRes.identName)) {
-        return getDict(argRes.identName);
+    if (argRes.identName) {
+        const k = argRes.normKey || toCasicKey(argRes.identName);
+        if (hasDictByKey(k)) return getDictByKey(k);
     }
     const parsed = parseCasicJsonToDict(argRes.value);
     return parsed.valid ? parsed.dict : {};
 }
 
-function parseAndEvaluateTokens(tokens) {
+// ==========================================
+// 4. トークン列 -> AST コンパイラ & 高速評価器
+// ==========================================
+
+const exprAstCache = new Map();
+
+function buildAstFromTokens(tokens) {
     let pos = 0;
 
     function peek() {
@@ -693,8 +675,7 @@ function parseAndEvaluateTokens(tokens) {
         let left = parseLogicalXor();
         while (matchOp('||')) {
             const right = parseLogicalXor();
-            const res = (isCasicTruthy(left.value) || isCasicTruthy(right.value)) ? 1 : 0;
-            left = { value: res, isTrueSpecial: false };
+            left = { kind: 'OR', left: left, right: right };
         }
         return left;
     }
@@ -704,10 +685,7 @@ function parseAndEvaluateTokens(tokens) {
         let left = parseLogicalAnd();
         while (matchOp('^^')) {
             const right = parseLogicalAnd();
-            const b1 = isCasicTruthy(left.value);
-            const b2 = isCasicTruthy(right.value);
-            const res = (b1 === b2) ? 0 : 1;
-            left = { value: res, isTrueSpecial: false };
+            left = { kind: 'XOR', left: left, right: right };
         }
         return left;
     }
@@ -717,8 +695,7 @@ function parseAndEvaluateTokens(tokens) {
         let left = parseEquality();
         while (matchOp('&&')) {
             const right = parseEquality();
-            const res = (isCasicTruthy(left.value) && isCasicTruthy(right.value)) ? 1 : 0;
-            left = { value: res, isTrueSpecial: false };
+            left = { kind: 'AND', left: left, right: right };
         }
         return left;
     }
@@ -731,8 +708,7 @@ function parseAndEvaluateTokens(tokens) {
             if (t && t.type === 'OP' && (t.value === '=' || t.value === '==' || t.value === '!=' || t.value === '<>')) {
                 const op = consume().value;
                 const right = parseRelational();
-                const res = applyEqualityOp(left, right, op);
-                left = { value: res, isTrueSpecial: false };
+                left = { kind: 'EQ', op: op, left: left, right: right };
             } else {
                 break;
             }
@@ -756,19 +732,11 @@ function parseAndEvaluateTokens(tokens) {
             }
         }
 
-        if (ops.length === 0) {
-            return first;
+        if (ops.length === 0) return first;
+        if (ops.length === 1) {
+            return { kind: 'REL1', op: ops[0], left: operands[0], right: operands[1] };
         }
-
-        let allTrue = true;
-        for (let i = 0; i < ops.length; i++) {
-            const stepRes = applyRelationalOp(operands[i].value, operands[i + 1].value, ops[i]);
-            if (!stepRes) {
-                allTrue = false;
-                break;
-            }
-        }
-        return { value: allTrue ? 1 : 0, isTrueSpecial: false };
+        return { kind: 'REL_CHAIN', ops: ops, operands: operands };
     }
 
     // 処理順10: <<, >>
@@ -779,8 +747,7 @@ function parseAndEvaluateTokens(tokens) {
             if (t && t.type === 'OP' && (t.value === '<<' || t.value === '>>')) {
                 const op = consume().value;
                 const right = parseConcat();
-                const res = applyNumericBinaryOp(left.value, right.value, op);
-                left = { value: res, isTrueSpecial: false };
+                left = { kind: 'BIN_NUM', op: op, left: left, right: right };
             } else {
                 break;
             }
@@ -793,8 +760,7 @@ function parseAndEvaluateTokens(tokens) {
         let left = parseAdditive();
         while (matchOp('&')) {
             const right = parseAdditive();
-            const combined = toDisplayString(left.value) + toDisplayString(right.value);
-            left = { value: combined, isTrueSpecial: false };
+            left = { kind: 'CONCAT', left: left, right: right };
         }
         return left;
     }
@@ -807,8 +773,7 @@ function parseAndEvaluateTokens(tokens) {
             if (t && t.type === 'OP' && (t.value === '+' || t.value === '-')) {
                 const op = consume().value;
                 const right = parseMultiplicative();
-                const res = applyNumericBinaryOp(left.value, right.value, op);
-                left = { value: res, isTrueSpecial: false };
+                left = { kind: 'ADD', op: op, left: left, right: right };
             } else {
                 break;
             }
@@ -824,8 +789,7 @@ function parseAndEvaluateTokens(tokens) {
             if (t && t.type === 'OP' && (t.value === '*' || t.value === '/' || t.value === '/.' || t.value === '%')) {
                 const op = consume().value;
                 const right = parseExponentiation();
-                const res = applyNumericBinaryOp(left.value, right.value, op);
-                left = { value: res, isTrueSpecial: false };
+                left = { kind: 'BIN_NUM', op: op, left: left, right: right };
             } else {
                 break;
             }
@@ -840,8 +804,7 @@ function parseAndEvaluateTokens(tokens) {
         if (t && t.type === 'OP' && (t.value === '^' || t.value === '**')) {
             consume();
             const right = parseExponentiation();
-            const res = applyNumericBinaryOp(left.value, right.value, '^');
-            return { value: res, isTrueSpecial: false };
+            return { kind: 'BIN_NUM', op: '^', left: left, right: right };
         }
         return left;
     }
@@ -857,29 +820,25 @@ function parseAndEvaluateTokens(tokens) {
 
     function parseBraceSliceBody(targetNode) {
         if (matchPunc('}')) {
-            if (targetNode.identName) {
-                const dictObj = getDict(targetNode.identName);
-                return { value: dictObj ? dictObj : {}, isTrueSpecial: false };
-            }
-            return { value: {}, isTrueSpecial: false };
+            return { kind: 'DICT_REF', target: targetNode };
         }
 
-        let startRes = null;
-        let endRes = null;
+        let startNode = null;
+        let endNode = null;
         let hasColon = false;
 
         if (!matchPunc(':')) {
-            startRes = parseLogicalOr();
+            startNode = parseLogicalOr();
             if (matchPunc(':')) {
                 hasColon = true;
                 if (!(peek() && peek().type === 'PUNC' && peek().value === '}')) {
-                    endRes = parseLogicalOr();
+                    endNode = parseLogicalOr();
                 }
             }
         } else {
             hasColon = true;
             if (!(peek() && peek().type === 'PUNC' && peek().value === '}')) {
-                endRes = parseLogicalOr();
+                endNode = parseLogicalOr();
             }
         }
 
@@ -887,8 +846,7 @@ function parseAndEvaluateTokens(tokens) {
             throw new Error('文字列の範囲指定に対応する "}" がありません');
         }
 
-        const sliced = applyStringBraceSlice(targetNode.value, startRes, endRes, hasColon);
-        return { value: sliced, isTrueSpecial: false };
+        return { kind: 'BRACE_SLICE', target: targetNode, start: startNode, end: endNode, hasColon: hasColon };
     }
 
     // 処理順4: -, ~, !
@@ -898,12 +856,9 @@ function parseAndEvaluateTokens(tokens) {
             const op = consume().value;
             const operand = parseUnary();
             if (op === '!') {
-                const inverted = isCasicTruthy(operand.value) ? 0 : 1;
-                return { value: inverted, isTrueSpecial: false };
-            } else {
-                const negated = applyNumericBinaryOp(0, operand.value, '-');
-                return { value: negated, isTrueSpecial: false };
+                return { kind: 'NOT', operand: operand };
             }
+            return { kind: 'NEG', operand: operand };
         }
         return parsePostfix();
     }
@@ -914,19 +869,8 @@ function parseAndEvaluateTokens(tokens) {
 
         while (true) {
             if (matchPunc('[')) {
-                if (node.identName && hasDict(node.identName)) {
-                    const dictObj = getDict(node.identName);
-                    const keyRes = parseLogicalOr();
-                    if (!matchPunc(']')) throw new Error('辞書のキー指定に対応する "]" がありません');
-                    const kStr = toDisplayString(keyRes.value);
-                    const val = Object.prototype.hasOwnProperty.call(dictObj, kStr) ? dictObj[kStr] : "";
-                    node = { value: val, isTrueSpecial: false };
-                    continue;
-                }
-
-                const baseArr = node.identName ? getArray(node.identName) : (Array.isArray(node.value) ? node.value : []);
                 if (matchPunc(']')) {
-                    node = { value: baseArr, isTrueSpecial: false };
+                    node = { kind: 'BRACKET_EMPTY', target: node };
                     continue;
                 }
 
@@ -939,10 +883,7 @@ function parseAndEvaluateTokens(tokens) {
                             secondExpr = parseLogicalOr();
                         }
                         if (!matchPunc(']')) throw new Error('配列の範囲指定に対応する "]" がありません');
-                        node = {
-                            value: applyArrayBracketAccess(baseArr, { type: 'slice', start: firstExpr, end: secondExpr }),
-                            isTrueSpecial: false
-                        };
+                        node = { kind: 'BRACKET_SLICE', target: node, start: firstExpr, end: secondExpr };
                         continue;
                     }
                 } else {
@@ -951,10 +892,7 @@ function parseAndEvaluateTokens(tokens) {
                         secondExpr = parseLogicalOr();
                     }
                     if (!matchPunc(']')) throw new Error('配列の範囲指定に対応する "]" がありません');
-                    node = {
-                        value: applyArrayBracketAccess(baseArr, { type: 'slice', start: null, end: secondExpr }),
-                        isTrueSpecial: false
-                    };
+                    node = { kind: 'BRACKET_SLICE', target: node, start: null, end: secondExpr };
                     continue;
                 }
 
@@ -963,10 +901,11 @@ function parseAndEvaluateTokens(tokens) {
                     indices.push(parseLogicalOr());
                 }
                 if (!matchPunc(']')) throw new Error('配列の要素指定に対応する "]" がありません');
-                node = {
-                    value: applyArrayBracketAccess(baseArr, { type: 'indices', indices: indices }),
-                    isTrueSpecial: false
-                };
+                if (indices.length === 1) {
+                    node = { kind: 'BRACKET_1', target: node, index: indices[0] };
+                } else {
+                    node = { kind: 'BRACKET_N', target: node, indices: indices };
+                }
                 continue;
             }
 
@@ -981,16 +920,16 @@ function parseAndEvaluateTokens(tokens) {
         return node;
     }
 
-    // 処理順1 & 2: 文字列リテラル / (式) / 識別子
+    // 処理順1 & 2: リテラル / (式) / 識別子
     function parsePrimary() {
         const t = peek();
         if (!t) {
-            return { value: "", isTrueSpecial: false };
+            return { kind: 'LIT', value: "", isTrueSpecial: false };
         }
 
         if (matchPunc('(')) {
             if (matchPunc(')')) {
-                return { value: "", isTrueSpecial: false };
+                return { kind: 'LIT', value: "", isTrueSpecial: false };
             }
             const inner = parseLogicalOr();
             if (!matchPunc(')')) {
@@ -999,34 +938,37 @@ function parseAndEvaluateTokens(tokens) {
             return inner;
         }
 
-        if (t.type === 'ARRAY_LITERAL') {
+        if (t.type === 'ARRAY_LITERAL_RAW') {
             consume();
-            return { value: cloneArrayDeep(t.value), isTrueSpecial: false };
+            if (t.hasDollar) {
+                return { kind: 'ARR_LIT_DYN', raw: t.raw };
+            }
+            return { kind: 'ARR_LIT_STATIC', value: parseCasicArrayLiteralString(t.raw) };
         }
 
         if (t.type === 'JSON_LITERAL') {
             consume();
             const parsed = parseCasicJsonToDict(t.raw);
             if (!parsed.valid) {
-                return { value: t.raw, isTrueSpecial: false, invalidJsonRaw: t.raw };
+                return { kind: 'LIT', value: t.raw, isTrueSpecial: false };
             }
-            return { value: parsed.dict, isTrueSpecial: false };
+            return { kind: 'JSON_LIT_STATIC', dict: parsed.dict };
         }
 
         if (t.type === 'STRING') {
             consume();
-            return { value: t.value, isTrueSpecial: t.isTrueLiteral === true };
+            return { kind: 'LIT', value: t.value, isTrueSpecial: t.isTrueLiteral === true };
         }
 
         if (t.type === 'NUMBER') {
             consume();
-            return { value: t.value, isTrueSpecial: false };
+            return { kind: 'LIT', value: t.value, isTrueSpecial: false };
         }
 
         if (t.type === 'IDENT') {
             consume();
             const name = t.value;
-            const lower = toCasicKey(name);
+            const normKey = t.normKey || toCasicKey(name);
 
             if (matchPunc('(')) {
                 const args = [];
@@ -1039,32 +981,294 @@ function parseAndEvaluateTokens(tokens) {
                         throw new Error('関数呼び出しに対応する ")" がありません');
                     }
                 }
-                const retVal = callBuiltinFunction(lower, args);
-                return { value: retVal, isTrueSpecial: false };
+                return { kind: 'CALL', normFn: normKey, args: args };
             }
 
+            if (normKey === 'true') return { kind: 'LIT', value: 1, isTrueSpecial: true, identName: name, normKey: 'true' };
+            if (normKey === 'false') return { kind: 'LIT', value: 0, isTrueSpecial: false, identName: name, normKey: 'false' };
+
             return {
-                value: getVar(name),
-                isTrueSpecial: (lower === 'true'),
-                identName: name
+                kind: 'VAR',
+                identName: name,
+                normKey: normKey
             };
         }
 
         throw new Error('式の構文が正しくありません: ' + t.value);
     }
 
-    const result = parseLogicalOr();
+    const ast = parseLogicalOr();
     if (pos < tokens.length) {
         throw new Error('式の途中に解釈できない部分があります: ' + tokens[pos].value);
     }
-    return result.value;
+    return ast;
+}
+
+function evalAstNodeFull(node) {
+    switch (node.kind) {
+        case 'LIT':
+            return node;
+        case 'VAR':
+            return {
+                value: getVarByKey(node.normKey),
+                isTrueSpecial: false,
+                identName: node.identName,
+                normKey: node.normKey
+            };
+        case 'ADD': {
+            const lVal = evalAstNodeValue(node.left);
+            const rVal = evalAstNodeValue(node.right);
+            if (typeof lVal === 'number' && typeof rVal === 'number') {
+                const res = node.op === '+' ? (lVal + rVal) : (lVal - rVal);
+                if (Number.isSafeInteger(res)) {
+                    return { value: res, isTrueSpecial: false };
+                }
+            }
+            return { value: applyNumericBinaryOp(lVal, rVal, node.op), isTrueSpecial: false };
+        }
+        case 'BIN_NUM': {
+            const lVal = evalAstNodeValue(node.left);
+            const rVal = evalAstNodeValue(node.right);
+            return { value: applyNumericBinaryOp(lVal, rVal, node.op), isTrueSpecial: false };
+        }
+        case 'CONCAT': {
+            const lVal = evalAstNodeValue(node.left);
+            const rVal = evalAstNodeValue(node.right);
+            return { value: toDisplayString(lVal) + toDisplayString(rVal), isTrueSpecial: false };
+        }
+        case 'REL1': {
+            const lVal = evalAstNodeValue(node.left);
+            const rVal = evalAstNodeValue(node.right);
+            if (typeof lVal === 'number' && typeof rVal === 'number') {
+                const op = node.op;
+                const b = op === '<' ? (lVal < rVal) : (op === '<=' ? (lVal <= rVal) : (op === '>' ? (lVal > rVal) : (lVal >= rVal)));
+                return { value: b ? 1 : 0, isTrueSpecial: false };
+            }
+            return { value: applyRelationalOp(lVal, rVal, node.op), isTrueSpecial: false };
+        }
+        case 'REL_CHAIN': {
+            const ops = node.ops;
+            const operands = node.operands;
+            let prevVal = evalAstNodeValue(operands[0]);
+            for (let i = 0; i < ops.length; i++) {
+                const nextVal = evalAstNodeValue(operands[i + 1]);
+                if (!applyRelationalOp(prevVal, nextVal, ops[i])) {
+                    return { value: 0, isTrueSpecial: false };
+                }
+                prevVal = nextVal;
+            }
+            return { value: 1, isTrueSpecial: false };
+        }
+        case 'EQ': {
+            const lRes = evalAstNodeFull(node.left);
+            const rRes = evalAstNodeFull(node.right);
+            return { value: applyEqualityOp(lRes, rRes, node.op), isTrueSpecial: false };
+        }
+        case 'AND': {
+            const lVal = evalAstNodeValue(node.left);
+            const rVal = evalAstNodeValue(node.right);
+            return { value: (isCasicTruthy(lVal) && isCasicTruthy(rVal)) ? 1 : 0, isTrueSpecial: false };
+        }
+        case 'OR': {
+            const lVal = evalAstNodeValue(node.left);
+            const rVal = evalAstNodeValue(node.right);
+            return { value: (isCasicTruthy(lVal) || isCasicTruthy(rVal)) ? 1 : 0, isTrueSpecial: false };
+        }
+        case 'XOR': {
+            const b1 = isCasicTruthy(evalAstNodeValue(node.left));
+            const b2 = isCasicTruthy(evalAstNodeValue(node.right));
+            return { value: (b1 === b2) ? 0 : 1, isTrueSpecial: false };
+        }
+        case 'NOT':
+            return { value: isCasicTruthy(evalAstNodeValue(node.operand)) ? 0 : 1, isTrueSpecial: false };
+        case 'NEG': {
+            const v = evalAstNodeValue(node.operand);
+            if (typeof v === 'number' && v !== 0 && Number.isSafeInteger(-v)) {
+                return { value: -v, isTrueSpecial: false };
+            }
+            return { value: applyNumericBinaryOp(0, v, '-'), isTrueSpecial: false };
+        }
+        case 'CALL': {
+            const argNodes = node.args;
+            const argResults = new Array(argNodes.length);
+            for (let i = 0; i < argNodes.length; i++) {
+                argResults[i] = evalAstNodeFull(argNodes[i]);
+            }
+            return { value: callBuiltinFunction(node.normFn, argResults), isTrueSpecial: false };
+        }
+        case 'BRACKET_1': {
+            const targetNode = node.target;
+            const idxVal = evalAstNodeValue(node.index);
+            if (targetNode.kind === 'VAR') {
+                const k = targetNode.normKey;
+                if (hasDictByKey(k)) {
+                    const dictObj = getDictByKey(k);
+                    const kStr = toDisplayString(idxVal);
+                    const val = Object.prototype.hasOwnProperty.call(dictObj, kStr) ? dictObj[kStr] : "";
+                    return { value: val, isTrueSpecial: false };
+                }
+                const arr = getArrayByKey(k);
+                const idx = typeof idxVal === 'number' ? (idxVal | 0) : Math.trunc(toCasicNum(idxVal));
+                if (idx < 1 || idx > arr.length) return { value: "", isTrueSpecial: false };
+                const elem = arr[idx - 1];
+                return { value: Array.isArray(elem) ? cloneArrayDeep(elem) : elem, isTrueSpecial: false };
+            }
+            const tRes = evalAstNodeFull(targetNode);
+            if (tRes.identName && hasDict(tRes.identName)) {
+                const dictObj = getDict(tRes.identName);
+                const kStr = toDisplayString(idxVal);
+                const val = Object.prototype.hasOwnProperty.call(dictObj, kStr) ? dictObj[kStr] : "";
+                return { value: val, isTrueSpecial: false };
+            }
+            const baseArr = tRes.identName ? getArray(tRes.identName) : (Array.isArray(tRes.value) ? tRes.value : []);
+            const idx = typeof idxVal === 'number' ? (idxVal | 0) : Math.trunc(toCasicNum(idxVal));
+            if (idx < 1 || idx > baseArr.length) return { value: "", isTrueSpecial: false };
+            const elem = baseArr[idx - 1];
+            return { value: Array.isArray(elem) ? cloneArrayDeep(elem) : elem, isTrueSpecial: false };
+        }
+        case 'BRACKET_N': {
+            const tRes = evalAstNodeFull(node.target);
+            const k = tRes.normKey || (tRes.identName ? toCasicKey(tRes.identName) : null);
+            if (k && hasDictByKey(k)) {
+                let cur = getDictByKey(k);
+                for (let i = 0; i < node.indices.length; i++) {
+                    const kStr = toDisplayString(evalAstNodeValue(node.indices[i]));
+                    if (typeof cur === 'string' && cur.startsWith('{')) {
+                        const p = parseCasicJsonToDict(cur);
+                        cur = p.valid ? p.dict : {};
+                    }
+                    if (!isPlainDictObject(cur) || !Object.prototype.hasOwnProperty.call(cur, kStr)) {
+                        return { value: "", isTrueSpecial: false };
+                    }
+                    cur = cur[kStr];
+                }
+                return { value: cur, isTrueSpecial: false };
+            }
+            let cur = k ? getArrayByKey(k) : (Array.isArray(tRes.value) ? tRes.value : []);
+            for (let i = 0; i < node.indices.length; i++) {
+                if (!Array.isArray(cur)) return { value: "", isTrueSpecial: false };
+                const idxVal = evalAstNodeValue(node.indices[i]);
+                const idx = typeof idxVal === 'number' ? (idxVal | 0) : Math.trunc(toCasicNum(idxVal));
+                if (idx < 1 || idx > cur.length) return { value: "", isTrueSpecial: false };
+                cur = cur[idx - 1];
+            }
+            return { value: Array.isArray(cur) ? cloneArrayDeep(cur) : cur, isTrueSpecial: false };
+        }
+        case 'BRACKET_EMPTY': {
+            if (node.target.kind === 'VAR') {
+                return { value: getArrayByKey(node.target.normKey), isTrueSpecial: false };
+            }
+            const tRes = evalAstNodeFull(node.target);
+            const baseArr = tRes.identName ? getArray(tRes.identName) : (Array.isArray(tRes.value) ? tRes.value : []);
+            return { value: baseArr, isTrueSpecial: false };
+        }
+        case 'BRACKET_SLICE': {
+            const tRes = evalAstNodeFull(node.target);
+            const baseArr = tRes.normKey ? getArrayByKey(tRes.normKey) : (tRes.identName ? getArray(tRes.identName) : (Array.isArray(tRes.value) ? tRes.value : []));
+            const len = baseArr.length;
+            const sIdx = node.start ? Math.max(1, evalIndexToInt(evalAstNodeFull(node.start), 1)) : 1;
+            const eIdx = node.end ? Math.min(len, evalIndexToInt(evalAstNodeFull(node.end), len)) : len;
+            if (sIdx > eIdx || sIdx > len || eIdx < 1) return { value: [], isTrueSpecial: false };
+            return { value: cloneArrayDeep(baseArr.slice(sIdx - 1, eIdx)), isTrueSpecial: false };
+        }
+        case 'DICT_REF': {
+            if (node.target.kind === 'VAR') {
+                const d = getDictByKey(node.target.normKey);
+                return { value: d ? d : {}, isTrueSpecial: false };
+            }
+            const tRes = evalAstNodeFull(node.target);
+            if (tRes.identName) {
+                const d = getDict(tRes.identName);
+                return { value: d ? d : {}, isTrueSpecial: false };
+            }
+            return { value: {}, isTrueSpecial: false };
+        }
+        case 'BRACE_SLICE': {
+            const targetVal = evalAstNodeValue(node.target);
+            const startRes = node.start ? evalAstNodeFull(node.start) : null;
+            const endRes = node.end ? evalAstNodeFull(node.end) : null;
+            return {
+                value: applyStringBraceSlice(targetVal, startRes, endRes, node.hasColon),
+                isTrueSpecial: false
+            };
+        }
+        case 'ARR_LIT_STATIC':
+            return { value: cloneArrayDeep(node.value), isTrueSpecial: false };
+        case 'ARR_LIT_DYN':
+            return { value: parseCasicArrayLiteralString(node.raw), isTrueSpecial: false };
+        case 'JSON_LIT_STATIC':
+            return { value: cloneDictDeep(node.dict), isTrueSpecial: false };
+        default:
+            return { value: "", isTrueSpecial: false };
+    }
+}
+
+// 値のみを高速に取得するホットパス関数（余分なラッパーオブジェクト生成を最小化）
+function evalAstNodeValue(node) {
+    switch (node.kind) {
+        case 'LIT':
+            return node.value;
+        case 'VAR':
+            return getVarByKey(node.normKey);
+        case 'ADD': {
+            const lVal = evalAstNodeValue(node.left);
+            const rVal = evalAstNodeValue(node.right);
+            if (typeof lVal === 'number' && typeof rVal === 'number') {
+                const res = node.op === '+' ? (lVal + rVal) : (lVal - rVal);
+                if (Number.isSafeInteger(res)) return res;
+            }
+            return applyNumericBinaryOp(lVal, rVal, node.op);
+        }
+        case 'BIN_NUM':
+            return applyNumericBinaryOp(evalAstNodeValue(node.left), evalAstNodeValue(node.right), node.op);
+        case 'CONCAT':
+            return toDisplayString(evalAstNodeValue(node.left)) + toDisplayString(evalAstNodeValue(node.right));
+        case 'REL1': {
+            const lVal = evalAstNodeValue(node.left);
+            const rVal = evalAstNodeValue(node.right);
+            if (typeof lVal === 'number' && typeof rVal === 'number') {
+                const op = node.op;
+                return (op === '<' ? (lVal < rVal) : (op === '<=' ? (lVal <= rVal) : (op === '>' ? (lVal > rVal) : (lVal >= rVal)))) ? 1 : 0;
+            }
+            return applyRelationalOp(lVal, rVal, node.op);
+        }
+        default:
+            return evalAstNodeFull(node).value;
+    }
+}
+
+function compileExpressionToAst(expr) {
+    if (typeof expr === 'number') {
+        return { kind: 'LIT', value: expr, isTrueSpecial: false };
+    }
+    const s = cleanText(expr);
+    if (s === '') {
+        return { kind: 'LIT', value: "", isTrueSpecial: false };
+    }
+    const cached = exprAstCache.get(s);
+    if (cached !== undefined) {
+        return cached;
+    }
+    const tokens = tokenizeExpression(s);
+    const ast = tokens.length === 0
+        ? { kind: 'LIT', value: "", isTrueSpecial: false }
+        : buildAstFromTokens(tokens);
+
+    if (exprAstCache.size > 8192) {
+        exprAstCache.clear();
+    }
+    exprAstCache.set(s, ast);
+    return ast;
+}
+
+function evaluateCompiledAst(ast) {
+    return evalAstNodeValue(ast);
 }
 
 function evaluateExpression(expr) {
     if (typeof expr === 'number') return expr;
     const s = cleanText(expr);
     if (s === '') return "";
-    const tokens = tokenizeExpression(s);
-    if (tokens.length === 0) return "";
-    return parseAndEvaluateTokens(tokens);
+    const ast = compileExpressionToAst(s);
+    return evalAstNodeValue(ast);
 }

@@ -1,5 +1,5 @@
 // ==========================================
-// CASIC 実行エンジン (casic-engine.js)
+// CASIC 高速実行エンジン — プリコンパイル & ジャンプテーブル方式 (casic-engine.js)
 // ==========================================
 
 function getMainCodeLinesArray() {
@@ -7,6 +7,526 @@ function getMainCodeLinesArray() {
     if (!codeEl) return [];
     return stripZeroWidthChars(codeEl.value).split('\r\n').join('\n').split('\n');
 }
+
+function sleepAsync(ms) {
+    return new Promise(function(resolve) {
+        setTimeout(resolve, ms);
+    });
+}
+
+function checkAbort() {
+    if (state.isAborting) {
+        throw new Error('実行がユーザーによって強制停止されました');
+    }
+}
+
+// ==========================================
+// 1. ステートメント & 行ブロックのプリコンパイラ
+// ==========================================
+
+function tryCompileVariableAssignmentOp(trimmed, lineNum) {
+    if (!trimmed || !isVarStartChar(trimmed[0])) return null;
+    let i = 1;
+    while (i < trimmed.length && isIdentPartChar(trimmed[i])) {
+        i++;
+    }
+    const varName = trimmed.slice(0, i);
+    if (!isValidVarIdentifier(varName)) return null;
+
+    while (i < trimmed.length && isSpaceChar(trimmed[i])) {
+        i++;
+    }
+    const rest = trimmed.slice(i);
+    const op = matchAssignmentOp(rest);
+    if (!op) return null;
+
+    const varKey = toCasicKey(varName);
+    const rhsRaw = cleanText(rest.slice(op.length));
+    let rhsAst = null;
+    let constNum = null;
+
+    if (rhsRaw === '') {
+        if (op === '+=' || op === '-=') {
+            constNum = 1;
+            rhsAst = { kind: 'LIT', value: 1, isTrueSpecial: false };
+        } else if (op === '=' || op === '&=') {
+            rhsAst = { kind: 'LIT', value: "", isTrueSpecial: false };
+        } else {
+            constNum = 0;
+            rhsAst = { kind: 'LIT', value: 0, isTrueSpecial: false };
+        }
+    } else {
+        rhsAst = compileExpressionToAst(rhsRaw);
+        if (rhsAst.kind === 'LIT' && typeof rhsAst.value === 'number') {
+            constNum = rhsAst.value;
+        }
+    }
+
+    return {
+        opType: 'VAR_ASSIGN',
+        lineNum: lineNum,
+        varKey: varKey,
+        assignOp: op,
+        rhsRaw: rhsRaw,
+        rhsAst: rhsAst,
+        constNum: constNum,
+        hasParen: (rhsRaw.indexOf('(') !== -1),
+        rawText: trimmed
+    };
+}
+
+function tryCompileBracketAssignmentOp(trimmed, lineNum) {
+    if (!trimmed || !isVarStartChar(trimmed[0])) return null;
+    let i = 1;
+    while (i < trimmed.length && isIdentPartChar(trimmed[i])) i++;
+    const targetName = trimmed.slice(0, i);
+
+    while (i < trimmed.length && isSpaceChar(trimmed[i])) i++;
+    if (trimmed[i] !== '[') return null;
+
+    let depth = 0;
+    let quoteChar = null;
+    let closeBracketIdx = -1;
+    for (let j = i; j < trimmed.length; j++) {
+        const ch = trimmed[j];
+        if ((ch === '"' || ch === "'") && trimmed[j - 1] !== CHAR_BSLASH) {
+            if (quoteChar === null) quoteChar = ch;
+            else if (quoteChar === ch) quoteChar = null;
+            continue;
+        }
+        if (quoteChar === null) {
+            if (ch === '[') depth++;
+            else if (ch === ']') {
+                depth--;
+                if (depth === 0) {
+                    closeBracketIdx = j;
+                    break;
+                }
+            }
+        }
+    }
+    if (closeBracketIdx === -1) return null;
+
+    const insideBracket = cleanText(trimmed.slice(i + 1, closeBracketIdx));
+    const afterBracket = cleanText(trimmed.slice(closeBracketIdx + 1));
+    const op = matchAssignmentOp(afterBracket);
+    if (!op) return null;
+
+    const rhsRaw = cleanText(afterBracket.slice(op.length));
+    const targetKey = toCasicKey(targetName);
+
+    let defaultVal = "";
+    if (op === '+=' || op === '-=') defaultVal = 1;
+    else if (op !== '=' && op !== '&=') defaultVal = 0;
+
+    const rhsAst = rhsRaw === ''
+        ? { kind: 'LIT', value: defaultVal, isTrueSpecial: false }
+        : compileExpressionToAst(rhsRaw);
+
+    if (insideBracket !== '') {
+        const indexExprs = splitTopLevelComma(insideBracket);
+        if (indexExprs.length === 1) {
+            return {
+                opType: 'BRACKET_ASSIGN_1',
+                lineNum: lineNum,
+                targetName: targetName,
+                targetKey: targetKey,
+                assignOp: op,
+                idxAst: compileExpressionToAst(indexExprs[0]),
+                idxRaw: indexExprs[0],
+                rhsAst: rhsAst,
+                rhsRaw: rhsRaw,
+                hasParen: (trimmed.indexOf('(') !== -1),
+                rawText: trimmed
+            };
+        }
+    }
+
+    return {
+        opType: 'BRACKET_ASSIGN_GEN',
+        lineNum: lineNum,
+        hasParen: (trimmed.indexOf('(') !== -1),
+        rawText: trimmed
+    };
+}
+
+function tryCompileDictBraceAssignmentOp(trimmed, lineNum) {
+    if (!trimmed || !isVarStartChar(trimmed[0])) return null;
+    let i = 1;
+    while (i < trimmed.length && isIdentPartChar(trimmed[i])) i++;
+    while (i < trimmed.length && isSpaceChar(trimmed[i])) i++;
+    if (trimmed[i] !== '{' || trimmed[i + 1] !== '}') return null;
+
+    const afterBrace = cleanText(trimmed.slice(i + 2));
+    const op = matchAssignmentOp(afterBrace);
+    if (!op) return null;
+
+    return {
+        opType: 'DICT_BRACE_ASSIGN',
+        lineNum: lineNum,
+        hasParen: (trimmed.indexOf('(') !== -1),
+        rawText: trimmed
+    };
+}
+
+function compileForHeaderSpec(insideStr, lineNum) {
+    const parts = splitTopLevelComma(insideStr);
+    if (parts.length === 0 || (parts.length === 1 && parts[0] === '')) {
+        return { error: '[Line ' + lineNum + '] for命令の繰り返し回数が指定されていません' };
+    }
+    if (parts.length > 2) {
+        return { error: '[Line ' + lineNum + '] for命令の引数が多すぎます' };
+    }
+    let varKey = null;
+    let countExpr = '';
+    if (parts.length === 1) {
+        countExpr = parts[0];
+    } else {
+        const varName = parts[0];
+        if (!isValidVarIdentifier(varName)) {
+            return { error: '[Line ' + lineNum + '] for命令のループ変数名 "' + varName + '" は変数名として使用できません' };
+        }
+        varKey = toCasicKey(varName);
+        countExpr = parts[1];
+    }
+    return {
+        error: null,
+        varKey: varKey,
+        countExpr: countExpr,
+        countAst: compileExpressionToAst(countExpr),
+        hasParen: (countExpr.indexOf('(') !== -1)
+    };
+}
+
+function compileSingleStatement(stmtRaw, lineNum) {
+    const trimmed = cleanText(stmtRaw);
+    if (trimmed === '') return null;
+
+    const dictOp = tryCompileDictBraceAssignmentOp(trimmed, lineNum);
+    if (dictOp) return dictOp;
+
+    const bracketOp = tryCompileBracketAssignmentOp(trimmed, lineNum);
+    if (bracketOp) return bracketOp;
+
+    const varOp = tryCompileVariableAssignmentOp(trimmed, lineNum);
+    if (varOp) return varOp;
+
+    let identEnd = 0;
+    if (isVarStartChar(trimmed[0])) {
+        identEnd = 1;
+        while (identEnd < trimmed.length && isIdentPartChar(trimmed[identEnd])) identEnd++;
+    }
+    const firstWordKey = identEnd > 0 ? toCasicKey(trimmed.slice(0, identEnd)) : '';
+    const restAfterIdent = identEnd > 0 ? cleanText(trimmed.slice(identEnd)) : '';
+
+    const cmdLen = readCommandWordLength(trimmed);
+    const rawCmdLower = cmdLen > 0 ? trimmed.slice(0, cmdLen).toLowerCase() : '';
+    const cmdLower = cmdLen > 0 ? normalizeCommandName(rawCmdLower) : '';
+    const rest = cmdLen > 0 ? trimmed.slice(cmdLen) : '';
+    const restTrimmed = cleanText(rest);
+
+    // インライン for
+    if (cmdLower === 'for' && restTrimmed.startsWith('(')) {
+        const paren = extractParenHead(restTrimmed);
+        if (!paren) {
+            return { opType: 'ERROR', lineNum: lineNum, message: '[Line ' + lineNum + '] for命令の括弧が正しくありません' };
+        }
+        if (paren.after === '') return null;
+        const forSpec = compileForHeaderSpec(paren.inside, lineNum);
+        if (forSpec.error) {
+            return { opType: 'ERROR', lineNum: lineNum, message: forSpec.error };
+        }
+        return {
+            opType: 'INLINE_FOR',
+            lineNum: lineNum,
+            varKey: forSpec.varKey,
+            countExpr: forSpec.countExpr,
+            countAst: forSpec.countAst,
+            countHasParen: forSpec.hasParen,
+            bodyOps: compileInlineStatements(paren.after, lineNum),
+            rawText: trimmed
+        };
+    }
+
+    // インライン if / else(b)
+    if ((cmdLower === 'if' || cmdLower === 'else') && restTrimmed.startsWith('(')) {
+        const paren = extractParenHead(restTrimmed);
+        if (!paren) {
+            return { opType: 'ERROR', lineNum: lineNum, message: '[Line ' + lineNum + '] ' + cmdLower + '命令の条件括弧が正しくありません' };
+        }
+        if (paren.after === '') return null;
+        return {
+            opType: 'INLINE_IF',
+            lineNum: lineNum,
+            invert: (cmdLower === 'else'),
+            condExpr: paren.inside,
+            condAst: compileExpressionToAst(paren.inside),
+            condHasParen: (paren.inside.indexOf('(') !== -1),
+            bodyOps: compileInlineStatements(paren.after, lineNum),
+            rawText: trimmed
+        };
+    }
+
+    // インライン while
+    if (cmdLower === 'while' && restTrimmed.startsWith('(')) {
+        const paren = extractParenHead(restTrimmed);
+        if (!paren) {
+            return { opType: 'ERROR', lineNum: lineNum, message: '[Line ' + lineNum + '] while命令の括弧が正しくありません' };
+        }
+        if (paren.after === '') return null;
+        return {
+            opType: 'INLINE_WHILE',
+            lineNum: lineNum,
+            condExpr: paren.inside,
+            condAst: compileExpressionToAst(paren.inside),
+            condHasParen: (paren.inside.indexOf('(') !== -1),
+            bodyOps: compileInlineStatements(paren.after, lineNum),
+            rawText: trimmed
+        };
+    }
+
+    // break / continue
+    if (cmdLower === 'break' || cmdLower === 'continue') {
+        let countAst = null;
+        let constCount = 1;
+        let exprStr = '';
+        if (restTrimmed !== '') {
+            const paren = extractParenHead(restTrimmed);
+            exprStr = paren ? paren.inside : restTrimmed;
+            if (exprStr !== '') {
+                countAst = compileExpressionToAst(exprStr);
+                if (countAst.kind === 'LIT' && typeof countAst.value === 'number') {
+                    constCount = Math.max(1, Math.round(countAst.value));
+                    countAst = null;
+                }
+            }
+        }
+        return {
+            opType: 'BREAK_CONT',
+            lineNum: lineNum,
+            mode: cmdLower,
+            constCount: constCount,
+            countAst: countAst,
+            countExpr: exprStr,
+            hasParen: (exprStr.indexOf('(') !== -1),
+            rawText: trimmed
+        };
+    }
+
+    // return
+    if (cmdLower === 'return' && (rest === '' || isSpaceChar(rest[0]) || rest[0] === '(' || rest[0] === '"' || rest[0] === "'" || rest[0] === '/' || rest[0] === '[' || rest[0] === '{')) {
+        const retAst = restTrimmed === ''
+            ? { kind: 'LIT', value: "", isTrueSpecial: false }
+            : compileExpressionToAst(restTrimmed);
+        return {
+            opType: 'RETURN',
+            lineNum: lineNum,
+            retExpr: restTrimmed,
+            retAst: retAst,
+            hasParen: (restTrimmed.indexOf('(') !== -1),
+            rawText: trimmed
+        };
+    }
+
+    // exit / fin
+    if (cmdLower === 'exit' && (rest === '' || isSpaceChar(rest[0]))) {
+        return {
+            opType: 'EXIT',
+            lineNum: lineNum,
+            rawCmdLower: rawCmdLower,
+            restTrimmed: restTrimmed,
+            rawText: trimmed
+        };
+    }
+
+    return {
+        opType: 'GENERIC_CMD',
+        lineNum: lineNum,
+        firstWordKey: firstWordKey,
+        restAfterIdent: restAfterIdent,
+        cmdLen: cmdLen,
+        rawCmdLower: rawCmdLower,
+        cmdLower: cmdLower,
+        rest: rest,
+        restTrimmed: restTrimmed,
+        hasParen: (trimmed.indexOf('(') !== -1),
+        rawText: trimmed
+    };
+}
+
+function compileInlineStatements(codeStr, lineNum) {
+    const stmts = splitStatementsByColon(codeStr);
+    const ops = [];
+    for (let i = 0; i < stmts.length; i++) {
+        const op = compileSingleStatement(stmts[i], lineNum);
+        if (op !== null) ops.push(op);
+    }
+    return ops;
+}
+
+function compileProgramStructure(lines, startLineOffset, registerFunctions) {
+    const labelScan = buildLabelMap(lines, startLineOffset);
+    const cfStructure = buildControlFlowStructure(lines, startLineOffset, registerFunctions);
+    const totalLines = lines.length;
+    const compiledLines = new Array(totalLines);
+
+    for (let lineIdx = 0; lineIdx < totalLines; lineIdx++) {
+        const lineNum = startLineOffset + lineIdx;
+        const info = cfStructure.lineInfos[lineIdx] || { kind: 'normal' };
+
+        if (info.kind === 'fun_single' || info.kind === 'fun_multi') {
+            compiledLines[lineIdx] = {
+                kind: info.kind,
+                lineNum: lineNum,
+                jumpLine: info.kind === 'fun_multi' ? (info.block.endLine + 1) : (lineIdx + 1)
+            };
+            continue;
+        }
+
+        if (info.kind === 'after_multi') {
+            compiledLines[lineIdx] = {
+                kind: 'after_multi',
+                lineNum: lineNum,
+                condExpr: info.condExpr,
+                hasParen: (info.condExpr.indexOf('(') !== -1),
+                bodyLines: lines.slice(lineIdx + 1, info.block.endLine),
+                bodyOffset: startLineOffset + lineIdx + 1,
+                jumpLine: info.block.endLine + 1
+            };
+            continue;
+        }
+
+        if (info.kind === 'if_multi') {
+            const blk = info.block;
+            const compBranches = blk.branches.map(function(br, bIdx) {
+                const isElse = (br.kind === 'else');
+                const condExpr = isElse ? null : br.condExpr;
+                return {
+                    kind: br.kind,
+                    lineIdx: br.lineIdx,
+                    lineNum: startLineOffset + br.lineIdx,
+                    condExpr: condExpr,
+                    condAst: isElse ? null : compileExpressionToAst(condExpr),
+                    hasParen: isElse ? false : (condExpr.indexOf('(') !== -1),
+                    inlineOps: (br.inlineCode && br.inlineCode !== '')
+                        ? compileInlineStatements(br.inlineCode, startLineOffset + br.lineIdx)
+                        : null,
+                    bodyStartLine: br.lineIdx + 1,
+                    nextBranchLine: (bIdx + 1 < blk.branches.length) ? blk.branches[bIdx + 1].lineIdx : (blk.endLine + 1)
+                };
+            });
+            blk._compiledBranches = compBranches;
+            compiledLines[lineIdx] = {
+                kind: 'if_multi',
+                lineNum: lineNum,
+                block: blk,
+                compBranches: compBranches,
+                endJumpLine: blk.endLine + 1
+            };
+            continue;
+        }
+
+        if (info.kind === 'elseif' || info.kind === 'else') {
+            const blk = info.block;
+            const compBranches = blk ? (blk._compiledBranches || null) : null;
+            compiledLines[lineIdx] = {
+                kind: info.kind,
+                lineNum: lineNum,
+                block: blk,
+                branchIndex: info.branchIndex,
+                compBranches: compBranches,
+                endJumpLine: blk ? (blk.endLine + 1) : (lineIdx + 1)
+            };
+            continue;
+        }
+
+        if (info.kind === 'else_cond_multi') {
+            compiledLines[lineIdx] = {
+                kind: 'else_cond_multi',
+                lineNum: lineNum,
+                condExpr: info.condExpr,
+                condAst: compileExpressionToAst(info.condExpr),
+                hasParen: (info.condExpr.indexOf('(') !== -1),
+                bodyStartLine: lineIdx + 1,
+                endJumpLine: info.block.endLine + 1
+            };
+            continue;
+        }
+
+        if (info.kind === 'for_multi') {
+            const forSpec = compileForHeaderSpec(info.condExpr, lineNum);
+            compiledLines[lineIdx] = {
+                kind: 'for_multi',
+                lineNum: lineNum,
+                forSpec: forSpec,
+                condExpr: info.condExpr,
+                bodyStartLine: lineIdx + 1,
+                endJumpLine: info.block.endLine + 1
+            };
+            continue;
+        }
+
+        if (info.kind === 'while_multi') {
+            compiledLines[lineIdx] = {
+                kind: 'while_multi',
+                lineNum: lineNum,
+                condExpr: info.condExpr,
+                condAst: compileExpressionToAst(info.condExpr),
+                hasParen: (info.condExpr.indexOf('(') !== -1),
+                bodyStartLine: lineIdx + 1,
+                endJumpLine: info.block.endLine + 1
+            };
+            continue;
+        }
+
+        if (info.kind === 'end') {
+            const blk = info.block;
+            compiledLines[lineIdx] = {
+                kind: 'end',
+                lineNum: lineNum,
+                block: blk,
+                blockType: blk ? blk.type : null,
+                startLine: blk ? blk.startLine : -1,
+                nextLine: lineIdx + 1
+            };
+            continue;
+        }
+
+        compiledLines[lineIdx] = {
+            kind: 'normal',
+            lineNum: lineNum,
+            stmtOps: compileInlineStatements(lines[lineIdx], lineNum),
+            nextLine: lineIdx + 1
+        };
+    }
+
+    return {
+        lines: lines,
+        startLineOffset: startLineOffset,
+        labelScan: labelScan,
+        cfStructure: cfStructure,
+        compiledLines: compiledLines
+    };
+}
+
+let cachedMainCodeRaw = null;
+let cachedMainProgram = null;
+
+function getCompiledMainProgram(forceRegisterFunctions) {
+    const codeEl = document.getElementById('code');
+    const rawVal = codeEl ? codeEl.value : '';
+    if (!forceRegisterFunctions && cachedMainProgram && cachedMainCodeRaw === rawVal) {
+        return cachedMainProgram;
+    }
+    const lines = stripZeroWidthChars(rawVal).split('\r\n').join('\n').split('\n');
+    cachedMainCodeRaw = rawVal;
+    cachedMainProgram = compileProgramStructure(lines, 1, true);
+    return cachedMainProgram;
+}
+
+// ==========================================
+// 2. 遷移・tick・予約タスク処理
+// ==========================================
 
 function handleActionTransition(action, lineIdx, lineNum, lineOutput, errors, labelMap, cfStructure, totalLines) {
     if (action.type === 'stop') {
@@ -33,7 +553,7 @@ function updateWatchedVarsOnTick() {
     const keys = Object.keys(state.watchedVars);
     for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
-        state.watchedVars[k].prevVal = getVar(k);
+        state.watchedVars[k].prevVal = getVarByKey(k);
     }
 }
 
@@ -63,23 +583,26 @@ function executeDueAfterTasksSync(dueTasks) {
         const task = dueTasks[i];
         if (task.cancelled) continue;
         if (task.isSingleLine) {
-            const sub = executeInlineStatementsSync(task.inlineCode, task.startLineOffset);
+            if (!task._compiledOps) {
+                task._compiledOps = compileInlineStatements(task.inlineCode, task.startLineOffset);
+            }
+            const sub = executeCompiledOpsSync(task._compiledOps);
             totalOut += sub.output;
             if (sub.error) throw new Error(sub.error);
         } else {
-            const bodyLines = task.bodyLines;
-            const offset = task.startLineOffset;
-            const labelScan = buildLabelMap(bodyLines, offset);
-            const cfStructure = buildControlFlowStructure(bodyLines, offset, false);
-            if (cfStructure.errors.length > 0) throw new Error(cfStructure.errors[0]);
+            if (!task._compiledProg) {
+                task._compiledProg = compileProgramStructure(task.bodyLines, task.startLineOffset, false);
+            }
+            const prog = task._compiledProg;
+            if (prog.cfStructure.errors.length > 0) throw new Error(prog.cfStructure.errors[0]);
 
             let lineIdx = 0;
             let evalBranchFlag = false;
             let steps = 0;
-            while (lineIdx >= 0 && lineIdx < bodyLines.length) {
+            while (lineIdx >= 0 && lineIdx < prog.compiledLines.length) {
                 steps++;
                 if (!state.isGameMode && steps > 100000) throw new Error('after予約タスク内の実行ステップ数が上限を超えました');
-                const stepRes = executeLineWithControlFlowSync(lineIdx, bodyLines, offset, labelScan.labels, cfStructure, evalBranchFlag);
+                const stepRes = executeCompiledLineSync(lineIdx, prog, evalBranchFlag);
                 totalOut += stepRes.output;
                 if (stepRes.errors && stepRes.errors.length > 0) throw new Error(stepRes.errors[0]);
                 if (stepRes.halted || stepRes.stopped) break;
@@ -93,29 +616,36 @@ function executeDueAfterTasksSync(dueTasks) {
 
 async function executeDueAfterTasksAsync(dueTasks) {
     let totalOut = '';
+    let sliceStart = performance.now();
     for (let i = 0; i < dueTasks.length; i++) {
         const task = dueTasks[i];
         if (task.cancelled) continue;
         if (task.isSingleLine) {
-            const sub = await executeInlineStatementsAsync(task.inlineCode, task.startLineOffset);
+            if (!task._compiledOps) {
+                task._compiledOps = compileInlineStatements(task.inlineCode, task.startLineOffset);
+            }
+            const sub = await executeCompiledOpsAsync(task._compiledOps);
             totalOut += sub.output;
             if (sub.error) throw new Error(sub.error);
         } else {
-            const bodyLines = task.bodyLines;
-            const offset = task.startLineOffset;
-            const labelScan = buildLabelMap(bodyLines, offset);
-            const cfStructure = buildControlFlowStructure(bodyLines, offset, false);
-            if (cfStructure.errors.length > 0) throw new Error(cfStructure.errors[0]);
+            if (!task._compiledProg) {
+                task._compiledProg = compileProgramStructure(task.bodyLines, task.startLineOffset, false);
+            }
+            const prog = task._compiledProg;
+            if (prog.cfStructure.errors.length > 0) throw new Error(prog.cfStructure.errors[0]);
 
             let lineIdx = 0;
             let evalBranchFlag = false;
             let steps = 0;
-            while (lineIdx >= 0 && lineIdx < bodyLines.length) {
+            while (lineIdx >= 0 && lineIdx < prog.compiledLines.length) {
                 checkAbort();
                 steps++;
-                if (steps % 50 === 0) await sleepAsync(0);
+                if ((steps & 4095) === 0 && performance.now() - sliceStart > 25) {
+                    await sleepAsync(0);
+                    sliceStart = performance.now();
+                }
                 if (!state.isGameMode && steps > 100000) throw new Error('after予約タスク内の実行ステップ数が上限を超えました');
-                const stepRes = await executeLineWithControlFlowAsync(lineIdx, bodyLines, offset, labelScan.labels, cfStructure, evalBranchFlag);
+                const stepRes = await executeCompiledLineAsync(lineIdx, prog, evalBranchFlag);
                 totalOut += stepRes.output;
                 if (stepRes.errors && stepRes.errors.length > 0) throw new Error(stepRes.errors[0]);
                 if (stepRes.halted || stepRes.stopped) break;
@@ -128,39 +658,423 @@ async function executeDueAfterTasksAsync(dueTasks) {
 }
 
 // ==========================================
-// [同期] ユーザー定義関数実行エンジン
+// 3. プリコンパイル済みステートメントの高速実行（同期）
 // ==========================================
 
-function evaluateIfBranchAtSync(block, startBranchIdx, lineNum) {
-    const branches = block.branches;
-    for (let bIdx = startBranchIdx; bIdx < branches.length; bIdx++) {
-        const br = branches[bIdx];
-        const isTaken = (br.kind === 'else') ? true : isCasicTruthy(evaluateExpression(br.condExpr));
-        const preOut = flushFunctionOutput('');
-        if (isTaken) {
-            let inlineRes = { output: preOut, error: null, action: null };
-            if (br.inlineCode && br.inlineCode !== '') {
-                const sub = executeInlineStatementsSync(br.inlineCode, startBranchIdx === bIdx ? lineNum : (br.lineIdx + 1));
-                inlineRes = { output: preOut + sub.output, error: sub.error, action: sub.action };
+function executeFastVarAssignOp(opObj) {
+    const varKey = opObj.varKey;
+    const op = opObj.assignOp;
+
+    if (op === '+=' || op === '-=') {
+        const cur = getVarByKey(varKey);
+        if (typeof cur === 'number' && opObj.constNum !== null) {
+            const res = op === '+=' ? (cur + opObj.constNum) : (cur - opObj.constNum);
+            if (Number.isSafeInteger(res)) {
+                setVarByKey(varKey, res);
+                return;
             }
-            return { taken: true, nextLineIdx: br.lineIdx + 1, evaluateBranchOnNext: false, inlineRes: inlineRes };
         }
-        if (bIdx + 1 < branches.length) {
-            return { taken: false, nextLineIdx: branches[bIdx + 1].lineIdx, evaluateBranchOnNext: true, inlineRes: { output: preOut, error: null, action: null } };
+        const rhsVal = opObj.constNum !== null ? opObj.constNum : evaluateCompiledAst(opObj.rhsAst);
+        if (typeof cur === 'number' && typeof rhsVal === 'number') {
+            const res = op === '+=' ? (cur + rhsVal) : (cur - rhsVal);
+            if (Number.isSafeInteger(res)) {
+                setVarByKey(varKey, res);
+                return;
+            }
         }
-        return { taken: false, nextLineIdx: block.endLine + 1, evaluateBranchOnNext: false, inlineRes: { output: preOut, error: null, action: null } };
+        setVarByKey(varKey, applyNumericBinaryOp(cur, rhsVal, op === '+=' ? '+' : '-'));
+        return;
     }
-    return { taken: false, nextLineIdx: block.endLine + 1, evaluateBranchOnNext: false, inlineRes: { output: '', error: null, action: null } };
+
+    if (op === '=') {
+        const val = evaluateCompiledAst(opObj.rhsAst);
+        setVarByKey(varKey, val);
+        return;
+    }
+
+    const cur = getVarByKey(varKey);
+    const rhsVal = evaluateCompiledAst(opObj.rhsAst);
+
+    if (op === '&=') {
+        setVarByKey(varKey, toDisplayString(cur) + toDisplayString(rhsVal));
+        return;
+    }
+
+    if (typeof cur === 'number' && typeof rhsVal === 'number') {
+        if (op === '*=') {
+            const res = cur * rhsVal;
+            if (Number.isSafeInteger(res)) { setVarByKey(varKey, res); return; }
+        } else if (op === '/=' && rhsVal !== 0) {
+            setVarByKey(varKey, Math.trunc(cur / rhsVal));
+            return;
+        } else if (op === '%=' && rhsVal !== 0) {
+            const absB = Math.abs(rhsVal);
+            setVarByKey(varKey, ((cur % absB) + absB) % absB);
+            return;
+        }
+    }
+
+    const baseOp = op.slice(0, -1);
+    setVarByKey(varKey, applyNumericBinaryOp(cur, rhsVal, baseOp));
 }
 
-function executeStatementSync(stmtRaw, lineNum) {
-    const trimmed = cleanText(stmtRaw);
-    if (trimmed === '') return { output: '', error: null, action: null };
+function executeFastBracket1AssignOp(opObj) {
+    const targetKey = opObj.targetKey;
+    const op = opObj.assignOp;
+    const idxVal = evaluateCompiledAst(opObj.idxAst);
+
+    if (hasDictByKey(targetKey)) {
+        const keyStr = toDisplayString(idxVal);
+        const dictObj = getDictByKey(targetKey);
+        const oldVal = Object.prototype.hasOwnProperty.call(dictObj, keyStr) ? dictObj[keyStr] : "";
+        const rhsVal = evaluateCompiledAst(opObj.rhsAst);
+
+        if (op === '=') {
+            dictObj[keyStr] = Array.isArray(rhsVal) ? formatArrayAsCasicString(rhsVal) : toVarStorage(rhsVal);
+        } else if (op === '&=') {
+            dictObj[keyStr] = toDisplayString(oldVal) + toDisplayString(rhsVal);
+        } else {
+            dictObj[keyStr] = applyNumericBinaryOp(oldVal, rhsVal, op.slice(0, -1));
+        }
+        if ( !targetKey.startsWith('_') || state.callStack.length === 0 ) {
+            state.lastModified = { kind: 'dict', key: targetKey };
+        }
+        return;
+    }
+
+    let idx = 0;
+    if (typeof idxVal === 'number' && Number.isFinite(idxVal)) {
+        idx = Math.trunc(idxVal);
+    } else {
+        const parsedNum = parseCasicNumber(idxVal);
+        if (!parsedNum.isValidNum) {
+            throw new Error('辞書 "' + opObj.targetName + '{}" が未宣言であるか、配列の要素番号に数値以外が指定されています: ' + opObj.idxRaw);
+        }
+        idx = Math.trunc(parsedNum.num);
+    }
+    if (idx < 1) {
+        throw new Error('配列の要素番号には1以上の整数を指定してください (指定値: ' + idx + ')');
+    }
+
+    const info = resolveArrayStoreByKey(targetKey);
+    if (Object.prototype.hasOwnProperty.call(info.dictStore, targetKey)) {
+        throw new Error('名前 "' + targetKey + '" は既に辞書として使用されているため、配列名と重複できません');
+    }
+    let arr = info.store[targetKey];
+    if (!arr) {
+        arr = [];
+        info.store[targetKey] = arr;
+    }
+    while (arr.length < idx) {
+        arr.push("");
+    }
+
+    const rhsVal = evaluateCompiledAst(opObj.rhsAst);
+    if (op === '=') {
+        arr[idx - 1] = Array.isArray(rhsVal) ? cloneArrayDeep(rhsVal) : toVarStorage(rhsVal);
+    } else {
+        const oldRaw = arr[idx - 1];
+        const oldVal = Array.isArray(oldRaw) ? formatArrayAsCasicString(oldRaw) : oldRaw;
+        if (op === '&=') {
+            arr[idx - 1] = toDisplayString(oldVal) + toDisplayString(rhsVal);
+        } else if (typeof oldVal === 'number' && typeof rhsVal === 'number' && (op === '+=' || op === '-=')) {
+            const res = op === '+=' ? (oldVal + rhsVal) : (oldVal - rhsVal);
+            arr[idx - 1] = Number.isSafeInteger(res) ? res : String(res);
+        } else {
+            arr[idx - 1] = applyNumericBinaryOp(oldVal, rhsVal, op.slice(0, -1));
+        }
+    }
+    if (!info.isLocal) {
+        state.lastModified = { kind: 'arr', key: targetKey };
+    }
+}
+
+function executeCompiledOpSync(opObj) {
+    if (!opObj) return { output: '', error: null, action: null };
+    const lineNum = opObj.lineNum;
 
     state.totalSteps++;
     if (!state.isGameMode && state.totalSteps > 200000) {
         return { output: '', error: '[Line ' + lineNum + '] 実行ステップ数が上限を超えました', action: { type: 'fin' } };
     }
+
+    try {
+        switch (opObj.opType) {
+            case 'VAR_ASSIGN':
+                executeFastVarAssignOp(opObj);
+                return { output: state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '', error: null, action: null };
+
+            case 'BRACKET_ASSIGN_1':
+                executeFastBracket1AssignOp(opObj);
+                return { output: state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '', error: null, action: null };
+
+            case 'BRACKET_ASSIGN_GEN':
+                tryExecuteBracketAssignment(opObj.rawText);
+                return { output: state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '', error: null, action: null };
+
+            case 'DICT_BRACE_ASSIGN':
+                tryExecuteDictBraceAssignment(opObj.rawText, lineNum);
+                return { output: state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '', error: null, action: null };
+
+            case 'INLINE_FOR': {
+                const countVal = evaluateCompiledAst(opObj.countAst);
+                const count = typeof countVal === 'number' ? Math.round(countVal) : Math.round(toCasicNum(countVal));
+                let totalOut = state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '';
+                const varKey = opObj.varKey;
+                const bodyOps = opObj.bodyOps;
+
+                for (let iter = 1; iter <= count; iter++) {
+                    if (varKey !== null) setVarByKey(varKey, iter);
+                    const subRes = executeCompiledOpsSync(bodyOps);
+                    if (subRes.output !== '') totalOut += subRes.output;
+                    if (subRes.error) return { output: totalOut, error: subRes.error, action: subRes.action };
+                    if (subRes.action) {
+                        if (subRes.action.type === 'break') {
+                            if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'break', count: subRes.action.count - 1 } };
+                            break;
+                        }
+                        if (subRes.action.type === 'continue') {
+                            if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
+                            continue;
+                        }
+                        return { output: totalOut, error: null, action: subRes.action };
+                    }
+                }
+                return { output: totalOut, error: null, action: null };
+            }
+
+            case 'INLINE_IF': {
+                const condVal = evaluateCompiledAst(opObj.condAst);
+                const preOut = state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '';
+                const truth = isCasicTruthy(condVal);
+                if (opObj.invert ? !truth : truth) {
+                    const subRes = executeCompiledOpsSync(opObj.bodyOps);
+                    return { output: preOut + subRes.output, error: subRes.error, action: subRes.action };
+                }
+                return { output: preOut, error: null, action: null };
+            }
+
+            case 'INLINE_WHILE': {
+                let totalOut = '';
+                let loopCounter = 0;
+                const bodyOps = opObj.bodyOps;
+                while (true) {
+                    loopCounter++;
+                    if (!state.isGameMode && loopCounter > 100000) {
+                        return { output: totalOut, error: '[Line ' + lineNum + '] 無限ループの可能性があります', action: null };
+                    }
+                    const condVal = evaluateCompiledAst(opObj.condAst);
+                    if (state.funcOutputBuffer !== '') totalOut += flushFunctionOutput('');
+                    if (!isCasicTruthy(condVal)) break;
+                    const subRes = executeCompiledOpsSync(bodyOps);
+                    if (subRes.output !== '') totalOut += subRes.output;
+                    if (subRes.error) return { output: totalOut, error: subRes.error, action: subRes.action };
+                    if (subRes.action) {
+                        if (subRes.action.type === 'break') {
+                            if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'break', count: subRes.action.count - 1 } };
+                            break;
+                        }
+                        if (subRes.action.type === 'continue') {
+                            if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
+                            continue;
+                        }
+                        return { output: totalOut, error: null, action: subRes.action };
+                    }
+                }
+                return { output: totalOut, error: null, action: null };
+            }
+
+            case 'BREAK_CONT': {
+                const count = opObj.countAst
+                    ? Math.max(1, Math.round(toCasicNum(evaluateCompiledAst(opObj.countAst))))
+                    : opObj.constCount;
+                return { output: state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '', error: null, action: { type: opObj.mode, count: count } };
+            }
+
+            case 'RETURN': {
+                const retVal = evaluateCompiledAst(opObj.retAst);
+                return { output: state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '', error: null, action: { type: 'return', value: retVal } };
+            }
+
+            case 'EXIT': {
+                if (opObj.restTrimmed !== '') {
+                    return { output: '', error: '[Line ' + lineNum + '] ' + opObj.rawCmdLower + '命令に引数は指定できません', action: null };
+                }
+                return { output: '', error: null, action: { type: 'fin' } };
+            }
+
+            case 'ERROR':
+                return { output: '', error: opObj.message, action: null };
+
+            default:
+                return executeStatementSync(opObj.rawText, lineNum);
+        }
+    } catch (e) {
+        return { output: flushFunctionOutput(''), error: '[Line ' + lineNum + '] 実行エラー: ' + e.message, action: null };
+    }
+}
+
+function executeCompiledOpsSync(ops) {
+    let out = '';
+    for (let i = 0; i < ops.length; i++) {
+        const res = executeCompiledOpSync(ops[i]);
+        if (res.output !== '') out += res.output;
+        if (res.error || res.action) return { output: out, error: res.error, action: res.action };
+    }
+    return { output: out, error: null, action: null };
+}
+
+function evaluateCompiledIfBranchSync(compBranches, startBranchIdx, endJumpLine) {
+    for (let bIdx = startBranchIdx; bIdx < compBranches.length; bIdx++) {
+        const br = compBranches[bIdx];
+        const isTaken = (br.kind === 'else') ? true : isCasicTruthy(evaluateCompiledAst(br.condAst));
+        const preOut = state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '';
+        if (isTaken) {
+            let inlineRes = { output: preOut, error: null, action: null };
+            if (br.inlineOps && br.inlineOps.length > 0) {
+                const sub = executeCompiledOpsSync(br.inlineOps);
+                inlineRes = { output: preOut + sub.output, error: sub.error, action: sub.action };
+            }
+            return { taken: true, nextLineIdx: br.bodyStartLine, evaluateBranchOnNext: false, inlineRes: inlineRes };
+        }
+        if (bIdx + 1 < compBranches.length) {
+            return { taken: false, nextLineIdx: br.nextBranchLine, evaluateBranchOnNext: true, inlineRes: { output: preOut, error: null, action: null } };
+        }
+        return { taken: false, nextLineIdx: endJumpLine, evaluateBranchOnNext: false, inlineRes: { output: preOut, error: null, action: null } };
+    }
+    return { taken: false, nextLineIdx: endJumpLine, evaluateBranchOnNext: false, inlineRes: { output: '', error: null, action: null } };
+}
+
+function executeCompiledLineSync(lineIdx, prog, evaluateBranchFlag) {
+    const cLine = prog.compiledLines[lineIdx];
+    const lineNum = cLine.lineNum;
+    const totalLines = prog.compiledLines.length;
+    let lineOutput = '';
+    let errors = [];
+
+    try {
+        switch (cLine.kind) {
+            case 'fun_single':
+            case 'fun_multi':
+                state.totalSteps++;
+                return { output: '', errors: errors, nextLineIdx: cLine.jumpLine, nextEvalBranch: false, halted: false, stopped: false };
+
+            case 'after_multi': {
+                state.totalSteps++;
+                const spec = parseAfterSpecAndEvaluate(cLine.condExpr);
+                state.afterTasks.push({
+                    remainingTicks: spec.ticks,
+                    name: spec.name,
+                    isSingleLine: false,
+                    inlineCode: '',
+                    bodyLines: cLine.bodyLines,
+                    startLineOffset: cLine.bodyOffset,
+                    cancelled: false
+                });
+                return { output: flushFunctionOutput(''), errors: errors, nextLineIdx: cLine.jumpLine, nextEvalBranch: false, halted: false, stopped: false };
+            }
+
+            case 'if_multi': {
+                state.totalSteps++;
+                const dec = evaluateCompiledIfBranchSync(cLine.compBranches, 0, cLine.endJumpLine);
+                lineOutput += dec.inlineRes.output;
+                if (dec.inlineRes.error) errors.push(dec.inlineRes.error);
+                if (dec.inlineRes.action) return handleActionTransition(dec.inlineRes.action, lineIdx, lineNum, lineOutput, errors, prog.labelScan.labels, prog.cfStructure, totalLines);
+                return { output: lineOutput, errors: errors, nextLineIdx: dec.nextLineIdx, nextEvalBranch: dec.evaluateBranchOnNext, halted: false, stopped: false };
+            }
+
+            case 'elseif':
+            case 'else': {
+                state.totalSteps++;
+                if (!cLine.block || !cLine.compBranches || !evaluateBranchFlag) {
+                    return { output: '', errors: errors, nextLineIdx: cLine.endJumpLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                const dec = evaluateCompiledIfBranchSync(cLine.compBranches, cLine.branchIndex, cLine.endJumpLine);
+                lineOutput += dec.inlineRes.output;
+                if (dec.inlineRes.error) errors.push(dec.inlineRes.error);
+                if (dec.inlineRes.action) return handleActionTransition(dec.inlineRes.action, lineIdx, lineNum, lineOutput, errors, prog.labelScan.labels, prog.cfStructure, totalLines);
+                return { output: lineOutput, errors: errors, nextLineIdx: dec.nextLineIdx, nextEvalBranch: dec.evaluateBranchOnNext, halted: false, stopped: false };
+            }
+
+            case 'else_cond_multi': {
+                state.totalSteps++;
+                const condVal = evaluateCompiledAst(cLine.condAst);
+                if (state.funcOutputBuffer !== '') lineOutput += flushFunctionOutput('');
+                if (isCasicTruthy(condVal)) {
+                    return { output: lineOutput, errors: errors, nextLineIdx: cLine.endJumpLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                return { output: lineOutput, errors: errors, nextLineIdx: cLine.bodyStartLine, nextEvalBranch: false, halted: false, stopped: false };
+            }
+
+            case 'for_multi': {
+                state.totalSteps++;
+                const fSpec = cLine.forSpec;
+                if (fSpec.error) throw new Error(fSpec.error);
+                const countVal = evaluateCompiledAst(fSpec.countAst);
+                const count = typeof countVal === 'number' ? Math.round(countVal) : Math.round(toCasicNum(countVal));
+                if (state.funcOutputBuffer !== '') lineOutput += flushFunctionOutput('');
+                if (count <= 0) {
+                    delete state.forStates[lineIdx];
+                    return { output: lineOutput, errors: errors, nextLineIdx: cLine.endJumpLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                state.forStates[lineIdx] = { current: 1, max: count, varKey: fSpec.varKey };
+                if (fSpec.varKey !== null) setVarByKey(fSpec.varKey, 1);
+                return { output: lineOutput, errors: errors, nextLineIdx: cLine.bodyStartLine, nextEvalBranch: false, halted: false, stopped: false };
+            }
+
+            case 'while_multi': {
+                state.totalSteps++;
+                const condVal = evaluateCompiledAst(cLine.condAst);
+                if (state.funcOutputBuffer !== '') lineOutput += flushFunctionOutput('');
+                if (!isCasicTruthy(condVal)) {
+                    return { output: lineOutput, errors: errors, nextLineIdx: cLine.endJumpLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                return { output: lineOutput, errors: errors, nextLineIdx: cLine.bodyStartLine, nextEvalBranch: false, halted: false, stopped: false };
+            }
+
+            case 'end': {
+                state.totalSteps++;
+                const bType = cLine.blockType;
+                if (bType === 'for') {
+                    const fState = state.forStates[cLine.startLine];
+                    if (fState && fState.current < fState.max) {
+                        fState.current += 1;
+                        if (fState.varKey !== null) setVarByKey(fState.varKey, fState.current);
+                        return { output: '', errors: errors, nextLineIdx: cLine.startLine + 1, nextEvalBranch: false, halted: false, stopped: false };
+                    }
+                    delete state.forStates[cLine.startLine];
+                    return { output: '', errors: errors, nextLineIdx: cLine.nextLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                if (bType === 'while') {
+                    return { output: '', errors: errors, nextLineIdx: cLine.startLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                return { output: '', errors: errors, nextLineIdx: cLine.nextLine, nextEvalBranch: false, halted: false, stopped: false };
+            }
+
+            default: {
+                const ops = cLine.stmtOps;
+                for (let sIdx = 0; sIdx < ops.length; sIdx++) {
+                    const res = executeCompiledOpSync(ops[sIdx]);
+                    if (res.output !== '') lineOutput += res.output;
+                    if (res.error) errors.push(res.error);
+                    if (res.action) return handleActionTransition(res.action, lineIdx, lineNum, lineOutput, errors, prog.labelScan.labels, prog.cfStructure, totalLines);
+                }
+                return { output: lineOutput, errors: errors, nextLineIdx: cLine.nextLine, nextEvalBranch: false, halted: false, stopped: false };
+            }
+        }
+    } catch (e) {
+        errors.push('[Line ' + lineNum + '] 実行エラー: ' + e.message);
+        return { output: flushFunctionOutput(lineOutput), errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
+    }
+}
+
+// ==========================================
+// 4. 汎用ステートメント実行（同期・互換フォールバック）
+// ==========================================
+
+function executeStatementSync(stmtRaw, lineNum) {
+    const trimmed = cleanText(stmtRaw);
+    if (trimmed === '') return { output: '', error: null, action: null };
 
     try {
         const dictAssignRes = tryExecuteDictBraceAssignment(trimmed, lineNum);
@@ -278,100 +1192,6 @@ function executeStatementSync(stmtRaw, lineNum) {
             return { output: flushFunctionOutput(''), error: null, action: null };
         }
 
-        if (cmdLower === 'if') {
-            const paren = extractParenHead(restTrimmed);
-            if (!paren) return { output: '', error: '[Line ' + lineNum + '] if命令の条件括弧が正しくありません', action: null };
-            if (paren.after === '') return { output: '', error: null, action: null };
-            const condVal = evaluateExpression(paren.inside);
-            const preOut = flushFunctionOutput('');
-            if (isCasicTruthy(condVal)) {
-                const subRes = executeInlineStatementsSync(paren.after, lineNum);
-                return { output: preOut + subRes.output, error: subRes.error, action: subRes.action };
-            }
-            return { output: preOut, error: null, action: null };
-        }
-
-        if (cmdLower === 'else' && restTrimmed.startsWith('(')) {
-            const paren = extractParenHead(restTrimmed);
-            if (!paren) return { output: '', error: '[Line ' + lineNum + '] else(b)命令の条件括弧が正しくありません', action: null };
-            if (paren.after === '') return { output: '', error: null, action: null };
-            const condVal = evaluateExpression(paren.inside);
-            const preOut = flushFunctionOutput('');
-            if (!isCasicTruthy(condVal)) {
-                const subRes = executeInlineStatementsSync(paren.after, lineNum);
-                return { output: preOut + subRes.output, error: subRes.error, action: subRes.action };
-            }
-            return { output: preOut, error: null, action: null };
-        }
-
-        if (cmdLower === 'for') {
-            const paren = extractParenHead(restTrimmed);
-            if (!paren) return { output: '', error: '[Line ' + lineNum + '] for命令の括弧が正しくありません', action: null };
-            if (paren.after === '') return { output: '', error: null, action: null };
-            const spec = parseForSpecAndEvaluateCount(paren.inside, lineNum);
-            let totalOut = flushFunctionOutput('');
-            for (let iter = 1; iter <= spec.count; iter++) {
-                if (spec.varName) setVar(spec.varName, iter);
-                const subRes = executeInlineStatementsSync(paren.after, lineNum);
-                totalOut += subRes.output;
-                if (subRes.error) return { output: totalOut, error: subRes.error, action: subRes.action };
-                if (subRes.action) {
-                    if (subRes.action.type === 'break') {
-                        if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'break', count: subRes.action.count - 1 } };
-                        break;
-                    }
-                    if (subRes.action.type === 'continue') {
-                        if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
-                        continue;
-                    }
-                    return { output: totalOut, error: null, action: subRes.action };
-                }
-            }
-            return { output: totalOut, error: null, action: null };
-        }
-
-        if (cmdLower === 'while') {
-            const paren = extractParenHead(restTrimmed);
-            if (!paren) return { output: '', error: '[Line ' + lineNum + '] while命令の括弧が正しくありません', action: null };
-            if (paren.after === '') return { output: '', error: null, action: null };
-            let totalOut = '';
-            let loopCounter = 0;
-            while (true) {
-                loopCounter++;
-                if (!state.isGameMode && loopCounter > 10000) return { output: totalOut, error: '[Line ' + lineNum + '] 無限ループの可能性があります', action: null };
-                const condVal = evaluateExpression(paren.inside);
-                totalOut += flushFunctionOutput('');
-                if (!isCasicTruthy(condVal)) break;
-                const subRes = executeInlineStatementsSync(paren.after, lineNum);
-                totalOut += subRes.output;
-                if (subRes.error) return { output: totalOut, error: subRes.error, action: subRes.action };
-                if (subRes.action) {
-                    if (subRes.action.type === 'break') {
-                        if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'break', count: subRes.action.count - 1 } };
-                        break;
-                    }
-                    if (subRes.action.type === 'continue') {
-                        if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
-                        continue;
-                    }
-                    return { output: totalOut, error: null, action: subRes.action };
-                }
-            }
-            return { output: totalOut, error: null, action: null };
-        }
-
-        if (cmdLower === 'break' || cmdLower === 'continue') {
-            let count = 1;
-            if (restTrimmed !== '') {
-                const paren = extractParenHead(restTrimmed);
-                const exprStr = paren ? paren.inside : restTrimmed;
-                if (exprStr !== '') {
-                    count = Math.max(1, Math.round(toCasicNum(evaluateExpression(exprStr))));
-                }
-            }
-            return { output: flushFunctionOutput(''), error: null, action: { type: cmdLower, count: count } };
-        }
-
         if (cmdLower === 'in') { executeInCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'charin') { executeCharinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'allin') { executeAllinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
@@ -405,148 +1225,50 @@ function executeStatementSync(stmtRaw, lineNum) {
     }
 }
 
-function executeInlineStatementsSync(codeStr, lineNum) {
-    const stmts = splitStatementsByColon(codeStr);
-    let out = '';
-    for (let i = 0; i < stmts.length; i++) {
-        const res = executeStatementSync(stmts[i], lineNum);
-        out += res.output;
-        if (res.error || res.action) return { output: out, error: res.error, action: res.action };
+// ==========================================
+// 5. ユーザー定義関数（プリコンパイルキャッシュ付き）
+// ==========================================
+
+function ensureUserFunctionCompiled(funcDef) {
+    if (funcDef._compiled) return funcDef._compiled;
+    const normParams = (funcDef.params || []).map(toCasicKey);
+    const paramSet = new Set(normParams);
+
+    if (funcDef.isSingleLine) {
+        funcDef._compiled = {
+            normParams: normParams,
+            paramSet: paramSet,
+            inlineOps: compileInlineStatements(funcDef.inlineCode, funcDef.startLineOffset),
+            prog: null
+        };
+    } else {
+        const prog = compileProgramStructure(funcDef.bodyLines, funcDef.startLineOffset, false);
+        funcDef._compiled = {
+            normParams: normParams,
+            paramSet: paramSet,
+            inlineOps: null,
+            prog: prog
+        };
     }
-    return { output: out, error: null, action: null };
-}
-
-function executeLineWithControlFlowSync(lineIdx, lines, startLineOffset, labelMap, cfStructure, evaluateBranchFlag) {
-    const lineNum = startLineOffset + lineIdx;
-    const info = cfStructure.lineInfos[lineIdx] || { kind: 'normal' };
-    let lineOutput = '';
-    let errors = [];
-
-    try {
-        if (info.kind === 'fun_single' || info.kind === 'fun_multi') {
-            state.totalSteps++;
-            return { output: '', errors: errors, nextLineIdx: info.kind === 'fun_multi' ? info.block.endLine + 1 : lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-        }
-
-        if (info.kind === 'after_multi') {
-            state.totalSteps++;
-            const spec = parseAfterSpecAndEvaluate(info.condExpr);
-            const bodyLines = lines.slice(lineIdx + 1, info.block.endLine);
-            state.afterTasks.push({
-                remainingTicks: spec.ticks,
-                name: spec.name,
-                isSingleLine: false,
-                inlineCode: '',
-                bodyLines: bodyLines,
-                startLineOffset: startLineOffset + lineIdx + 1,
-                cancelled: false
-            });
-            return { output: flushFunctionOutput(''), errors: errors, nextLineIdx: info.block.endLine + 1, nextEvalBranch: false, halted: false, stopped: false };
-        }
-
-        if (info.kind === 'if_multi') {
-            state.totalSteps++;
-            const branchDecision = evaluateIfBranchAtSync(info.block, 0, lineNum);
-            lineOutput += branchDecision.inlineRes.output;
-            if (branchDecision.inlineRes.error) errors.push(branchDecision.inlineRes.error);
-            if (branchDecision.inlineRes.action) return handleActionTransition(branchDecision.inlineRes.action, lineIdx, lineNum, lineOutput, errors, labelMap, cfStructure, lines.length);
-            return { output: lineOutput, errors: errors, nextLineIdx: branchDecision.nextLineIdx, nextEvalBranch: branchDecision.evaluateBranchOnNext, halted: false, stopped: false };
-        }
-
-        if (info.kind === 'else_cond_multi') {
-            state.totalSteps++;
-            const condVal = evaluateExpression(info.condExpr);
-            lineOutput += flushFunctionOutput('');
-            if (isCasicTruthy(condVal)) {
-                return { output: lineOutput, errors: errors, nextLineIdx: info.block.endLine + 1, nextEvalBranch: false, halted: false, stopped: false };
-            }
-            return { output: lineOutput, errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-        }
-
-        if (info.kind === 'elseif' || info.kind === 'else') {
-            state.totalSteps++;
-            if (!info.block) return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-            if (!evaluateBranchFlag) return { output: '', errors: errors, nextLineIdx: info.block.endLine + 1, nextEvalBranch: false, halted: false, stopped: false };
-            
-            const branchDecision = evaluateIfBranchAtSync(info.block, info.branchIndex, lineNum);
-            lineOutput += branchDecision.inlineRes.output;
-            if (branchDecision.inlineRes.error) errors.push(branchDecision.inlineRes.error);
-            if (branchDecision.inlineRes.action) return handleActionTransition(branchDecision.inlineRes.action, lineIdx, lineNum, lineOutput, errors, labelMap, cfStructure, lines.length);
-            return { output: lineOutput, errors: errors, nextLineIdx: branchDecision.nextLineIdx, nextEvalBranch: branchDecision.evaluateBranchOnNext, halted: false, stopped: false };
-        }
-
-        if (info.kind === 'for_multi') {
-            state.totalSteps++;
-            const spec = parseForSpecAndEvaluateCount(info.condExpr, lineNum);
-            lineOutput += flushFunctionOutput('');
-            if (spec.count <= 0) {
-                delete state.forStates[lineIdx];
-                return { output: lineOutput, errors: errors, nextLineIdx: info.block.endLine + 1, nextEvalBranch: false, halted: false, stopped: false };
-            }
-            state.forStates[lineIdx] = { current: 1, max: spec.count, varName: spec.varName };
-            if (spec.varName) setVar(spec.varName, 1);
-            return { output: lineOutput, errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-        }
-
-        if (info.kind === 'while_multi') {
-            state.totalSteps++;
-            const condVal = evaluateExpression(info.condExpr);
-            lineOutput += flushFunctionOutput('');
-            if (!isCasicTruthy(condVal)) return { output: lineOutput, errors: errors, nextLineIdx: info.block.endLine + 1, nextEvalBranch: false, halted: false, stopped: false };
-            return { output: lineOutput, errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-        }
-
-        if (info.kind === 'end') {
-            state.totalSteps++;
-            const blk = info.block;
-            if (!blk) return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-            if (blk.type === 'if' || blk.type === 'else_cond' || blk.type === 'after' || blk.type === 'fun') return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-            if (blk.type === 'for') {
-                const fState = state.forStates[blk.startLine];
-                if (fState && fState.current < fState.max) {
-                    fState.current += 1;
-                    if (fState.varName) setVar(fState.varName, fState.current);
-                    return { output: '', errors: errors, nextLineIdx: blk.startLine + 1, nextEvalBranch: false, halted: false, stopped: false };
-                } else {
-                    delete state.forStates[blk.startLine];
-                    return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-                }
-            }
-            if (blk.type === 'while') {
-                return { output: '', errors: errors, nextLineIdx: blk.startLine, nextEvalBranch: false, halted: false, stopped: false };
-            }
-        }
-
-        const statements = splitStatementsByColon(lines[lineIdx]);
-        for (let sIdx = 0; sIdx < statements.length; sIdx++) {
-            const res = executeStatementSync(statements[sIdx], lineNum);
-            lineOutput += res.output;
-            if (res.error) errors.push(res.error);
-            if (res.action) return handleActionTransition(res.action, lineIdx, lineNum, lineOutput, errors, labelMap, cfStructure, lines.length);
-        }
-
-        return { output: lineOutput, errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-    } catch (e) {
-        errors.push('[Line ' + lineNum + '] 実行エラー: ' + e.message);
-        return { output: flushFunctionOutput(lineOutput), errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-    }
+    return funcDef._compiled;
 }
 
 function invokeUserDefinedFunction(funcDef, argResults) {
     if (state.callStack.length >= 200) {
         throw new Error('関数呼び出しのネストが深すぎます（無限再帰の可能性があります）: ' + funcDef.name + '()');
     }
+    const comp = ensureUserFunctionCompiled(funcDef);
     const frame = {
         funcName: funcDef.name,
         locals: {},
         localArrays: {},
         localDicts: {},
-        paramSet: new Set(funcDef.params),
+        paramSet: comp.paramSet,
         forStates: {}
     };
 
-    for (let i = 0; i < funcDef.params.length; i++) {
-        const pKey = funcDef.params[i];
+    for (let i = 0; i < comp.normParams.length; i++) {
+        const pKey = comp.normParams[i];
         const argVal = (i < argResults.length) ? argResults[i].value : "";
         frame.locals[pKey] = toVarStorage(argVal);
     }
@@ -557,33 +1279,30 @@ function invokeUserDefinedFunction(funcDef, argResults) {
 
     try {
         if (funcDef.isSingleLine) {
-            const res = executeInlineStatementsSync(funcDef.inlineCode, funcDef.startLineOffset);
+            const res = executeCompiledOpsSync(comp.inlineOps);
             if (res.output) state.funcOutputBuffer += res.output;
             if (res.error) throw new Error(res.error);
             if (res.action && res.action.type === 'return') return res.action.value;
             return "";
         }
 
-        const bodyLines = funcDef.bodyLines;
-        const offset = funcDef.startLineOffset;
-        const labelScan = buildLabelMap(bodyLines, offset);
-        const cfStructure = buildControlFlowStructure(bodyLines, offset, false);
-
-        if (labelScan.errors.length > 0) throw new Error(labelScan.errors[0]);
-        if (cfStructure.errors.length > 0) throw new Error(cfStructure.errors[0]);
+        const prog = comp.prog;
+        if (prog.labelScan.errors.length > 0) throw new Error(prog.labelScan.errors[0]);
+        if (prog.cfStructure.errors.length > 0) throw new Error(prog.cfStructure.errors[0]);
 
         let lineIdx = 0;
         let evalBranchFlag = false;
         const MAX_FUNC_STEPS = 100000;
         let steps = 0;
+        const totalLines = prog.compiledLines.length;
 
-        while (lineIdx >= 0 && lineIdx < bodyLines.length) {
+        while (lineIdx >= 0 && lineIdx < totalLines) {
             steps++;
             if (!state.isGameMode && steps > MAX_FUNC_STEPS) {
                 throw new Error('関数 "' + funcDef.name + '" 内の実行ステップ数が上限を超えました');
             }
 
-            const stepRes = executeLineWithControlFlowSync(lineIdx, bodyLines, offset, labelScan.labels, cfStructure, evalBranchFlag);
+            const stepRes = executeCompiledLineSync(lineIdx, prog, evalBranchFlag);
             if (stepRes.output) state.funcOutputBuffer += stepRes.output;
             if (stepRes.errors && stepRes.errors.length > 0) {
                 throw new Error(stepRes.errors[0]);
@@ -607,26 +1326,28 @@ function invokeUserDefinedFunction(funcDef, argResults) {
 }
 
 // ==========================================
-// [非同期] ユーザー定義関数実行＆式内関数事前解決
+// 6. [非同期 & 時間スライス同期ファストパス] 実行エンジン
 // ==========================================
 
 let asyncTempVarCounter = 1;
+let currentSliceStartTime = 0;
 
 async function invokeUserDefinedFunctionAsync(funcDef, argResults) {
     if (state.callStack.length >= 200) {
         throw new Error('関数呼び出しのネストが深すぎます（無限再帰の可能性があります）: ' + funcDef.name + '()');
     }
+    const comp = ensureUserFunctionCompiled(funcDef);
     const frame = {
         funcName: funcDef.name,
         locals: {},
         localArrays: {},
         localDicts: {},
-        paramSet: new Set(funcDef.params),
+        paramSet: comp.paramSet,
         forStates: {}
     };
 
-    for (let i = 0; i < funcDef.params.length; i++) {
-        const pKey = funcDef.params[i];
+    for (let i = 0; i < comp.normParams.length; i++) {
+        const pKey = comp.normParams[i];
         const argVal = (i < argResults.length) ? argResults[i].value : "";
         frame.locals[pKey] = toVarStorage(argVal);
     }
@@ -637,35 +1358,35 @@ async function invokeUserDefinedFunctionAsync(funcDef, argResults) {
 
     try {
         if (funcDef.isSingleLine) {
-            const res = await executeInlineStatementsAsync(funcDef.inlineCode, funcDef.startLineOffset);
+            const res = await executeCompiledOpsAsync(comp.inlineOps);
             if (res.output) state.funcOutputBuffer += res.output;
             if (res.error) throw new Error(res.error);
             if (res.action && res.action.type === 'return') return res.action.value;
             return "";
         }
 
-        const bodyLines = funcDef.bodyLines;
-        const offset = funcDef.startLineOffset;
-        const labelScan = buildLabelMap(bodyLines, offset);
-        const cfStructure = buildControlFlowStructure(bodyLines, offset, false);
-
-        if (labelScan.errors.length > 0) throw new Error(labelScan.errors[0]);
-        if (cfStructure.errors.length > 0) throw new Error(cfStructure.errors[0]);
+        const prog = comp.prog;
+        if (prog.labelScan.errors.length > 0) throw new Error(prog.labelScan.errors[0]);
+        if (prog.cfStructure.errors.length > 0) throw new Error(prog.cfStructure.errors[0]);
 
         let lineIdx = 0;
         let evalBranchFlag = false;
         const MAX_FUNC_STEPS = 100000;
         let steps = 0;
+        const totalLines = prog.compiledLines.length;
 
-        while (lineIdx >= 0 && lineIdx < bodyLines.length) {
+        while (lineIdx >= 0 && lineIdx < totalLines) {
             checkAbort();
             steps++;
-            if (steps % 50 === 0) await sleepAsync(0);
+            if ((steps & 4095) === 0 && performance.now() - currentSliceStartTime > 25) {
+                await sleepAsync(0);
+                currentSliceStartTime = performance.now();
+            }
             if (!state.isGameMode && steps > MAX_FUNC_STEPS) {
                 throw new Error('関数 "' + funcDef.name + '" 内の実行ステップ数が上限を超えました');
             }
 
-            const stepRes = await executeLineWithControlFlowAsync(lineIdx, bodyLines, offset, labelScan.labels, cfStructure, evalBranchFlag);
+            const stepRes = await executeCompiledLineAsync(lineIdx, prog, evalBranchFlag);
             if (stepRes.output) state.funcOutputBuffer += stepRes.output;
             if (stepRes.errors && stepRes.errors.length > 0) {
                 throw new Error(stepRes.errors[0]);
@@ -739,7 +1460,7 @@ function findFirstUserFuncCallSpan(str) {
 }
 
 async function preResolveUserFunctionsInTextAsync(rawText) {
-    if (!state.isGameMode || Object.keys(state.functions).length === 0) {
+    if (!state.isGameMode || !rawText || rawText.indexOf('(') === -1 || Object.keys(state.functions).length === 0) {
         return { text: rawText, tempKeys: [] };
     }
     let current = rawText;
@@ -766,6 +1487,7 @@ async function preResolveUserFunctionsInTextAsync(rawText) {
         const retVal = await invokeUserDefinedFunctionAsync(funcDef, argResults);
         const tempVarName = '__async_fn_' + (asyncTempVarCounter++);
         state.asyncTempVars[tempVarName] = toVarStorage(retVal);
+        state.hasAsyncTempVars = true;
         tempKeys.push(tempVarName);
 
         current = current.slice(0, match.start) + tempVarName + current.slice(match.end);
@@ -779,27 +1501,12 @@ function cleanupAsyncTempKeys(tempKeys) {
     for (let i = 0; i < tempKeys.length; i++) {
         delete state.asyncTempVars[tempKeys[i]];
     }
+    state.hasAsyncTempVars = Object.keys(state.asyncTempVars).length > 0;
 }
 
-// ==========================================
-// 3. [非同期] メイン実行エンジン (wait 等に対応)
-// ==========================================
-
-function sleepAsync(ms) {
-    return new Promise(function(resolve) {
-        setTimeout(resolve, ms);
-    });
-}
-
-function checkAbort() {
-    if (state.isAborting) {
-        throw new Error('実行がユーザーによって強制停止されました');
-    }
-}
-
-async function executeStatementAsync(stmtRaw, lineNum) {
-    const rawTrimmed = cleanText(stmtRaw);
-    if (rawTrimmed === '') return { output: '', error: null, action: null };
+async function executeCompiledOpAsync(opObj) {
+    if (!opObj) return { output: '', error: null, action: null };
+    const lineNum = opObj.lineNum;
 
     state.totalSteps++;
     if (!state.isGameMode && state.totalSteps > 200000) {
@@ -810,17 +1517,178 @@ async function executeStatementAsync(stmtRaw, lineNum) {
         };
     }
 
+    try {
+        // gameモード時のユーザー関数呼び出しが含まれない場合は同期ファストパスで即座に処理
+        const mayNeedAsyncFuncResolve = state.isGameMode && opObj.hasParen && Object.keys(state.functions).length > 0;
+
+        if (!mayNeedAsyncFuncResolve) {
+            if (opObj.opType === 'VAR_ASSIGN') {
+                executeFastVarAssignOp(opObj);
+                return { output: state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '', error: null, action: null };
+            }
+            if (opObj.opType === 'BRACKET_ASSIGN_1') {
+                executeFastBracket1AssignOp(opObj);
+                return { output: state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '', error: null, action: null };
+            }
+            if (opObj.opType === 'BRACKET_ASSIGN_GEN') {
+                tryExecuteBracketAssignment(opObj.rawText);
+                return { output: state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '', error: null, action: null };
+            }
+            if (opObj.opType === 'DICT_BRACE_ASSIGN') {
+                tryExecuteDictBraceAssignment(opObj.rawText, lineNum);
+                return { output: state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '', error: null, action: null };
+            }
+            if (opObj.opType === 'BREAK_CONT' || opObj.opType === 'RETURN' || opObj.opType === 'EXIT' || opObj.opType === 'ERROR') {
+                return executeCompiledOpSync(opObj);
+            }
+        }
+
+        if (opObj.opType === 'INLINE_FOR') {
+            let count = 0;
+            if (state.isGameMode && opObj.countHasParen && Object.keys(state.functions).length > 0) {
+                const cRes = await preResolveUserFunctionsInTextAsync(opObj.countExpr);
+                try {
+                    count = Math.round(toCasicNum(evaluateExpression(cRes.text)));
+                } finally {
+                    cleanupAsyncTempKeys(cRes.tempKeys);
+                }
+            } else {
+                const countVal = evaluateCompiledAst(opObj.countAst);
+                count = typeof countVal === 'number' ? Math.round(countVal) : Math.round(toCasicNum(countVal));
+            }
+
+            let totalOut = state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '';
+            const varKey = opObj.varKey;
+            const bodyOps = opObj.bodyOps;
+
+            for (let iter = 1; iter <= count; iter++) {
+                if (varKey !== null) setVarByKey(varKey, iter);
+                if ((iter & 4095) === 0) {
+                    checkAbort();
+                    if (performance.now() - currentSliceStartTime > 25) {
+                        await sleepAsync(0);
+                        currentSliceStartTime = performance.now();
+                    }
+                }
+                const subRes = await executeCompiledOpsAsync(bodyOps);
+                if (subRes.output !== '') totalOut += subRes.output;
+                if (subRes.error) return { output: totalOut, error: subRes.error, action: subRes.action };
+                if (subRes.action) {
+                    if (subRes.action.type === 'break') {
+                        if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'break', count: subRes.action.count - 1 } };
+                        break;
+                    }
+                    if (subRes.action.type === 'continue') {
+                        if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
+                        continue;
+                    }
+                    return { output: totalOut, error: null, action: subRes.action };
+                }
+            }
+            return { output: totalOut, error: null, action: null };
+        }
+
+        if (opObj.opType === 'INLINE_IF') {
+            let condVal = 0;
+            if (state.isGameMode && opObj.condHasParen && Object.keys(state.functions).length > 0) {
+                const cRes = await preResolveUserFunctionsInTextAsync(opObj.condExpr);
+                try {
+                    condVal = evaluateExpression(cRes.text);
+                } finally {
+                    cleanupAsyncTempKeys(cRes.tempKeys);
+                }
+            } else {
+                condVal = evaluateCompiledAst(opObj.condAst);
+            }
+            const preOut = state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '';
+            const truth = isCasicTruthy(condVal);
+            if (opObj.invert ? !truth : truth) {
+                const subRes = await executeCompiledOpsAsync(opObj.bodyOps);
+                return { output: preOut + subRes.output, error: subRes.error, action: subRes.action };
+            }
+            return { output: preOut, error: null, action: null };
+        }
+
+        if (opObj.opType === 'INLINE_WHILE') {
+            let totalOut = '';
+            let loopCounter = 0;
+            const bodyOps = opObj.bodyOps;
+            while (true) {
+                loopCounter++;
+                if (!state.isGameMode && loopCounter > 100000) {
+                    return { output: totalOut, error: '[Line ' + lineNum + '] 無限ループの可能性があります', action: null };
+                }
+                if ((loopCounter & 4095) === 0) {
+                    checkAbort();
+                    if (performance.now() - currentSliceStartTime > 25) {
+                        await sleepAsync(0);
+                        currentSliceStartTime = performance.now();
+                    }
+                }
+                let condVal = 0;
+                if (state.isGameMode && opObj.condHasParen && Object.keys(state.functions).length > 0) {
+                    const cRes = await preResolveUserFunctionsInTextAsync(opObj.condExpr);
+                    try {
+                        condVal = evaluateExpression(cRes.text);
+                    } finally {
+                        cleanupAsyncTempKeys(cRes.tempKeys);
+                    }
+                } else {
+                    condVal = evaluateCompiledAst(opObj.condAst);
+                }
+                if (state.funcOutputBuffer !== '') totalOut += flushFunctionOutput('');
+                if (!isCasicTruthy(condVal)) break;
+
+                const subRes = await executeCompiledOpsAsync(bodyOps);
+                if (subRes.output !== '') totalOut += subRes.output;
+                if (subRes.error) return { output: totalOut, error: subRes.error, action: subRes.action };
+                if (subRes.action) {
+                    if (subRes.action.type === 'break') {
+                        if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'break', count: subRes.action.count - 1 } };
+                        break;
+                    }
+                    if (subRes.action.type === 'continue') {
+                        if (subRes.action.count > 1) return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
+                        continue;
+                    }
+                    return { output: totalOut, error: null, action: subRes.action };
+                }
+            }
+            return { output: totalOut, error: null, action: null };
+        }
+
+        return await executeStatementAsync(opObj.rawText, lineNum);
+    } catch (e) {
+        return { output: flushFunctionOutput(''), error: '[Line ' + lineNum + '] 実行エラー: ' + e.message, action: null };
+    }
+}
+
+async function executeCompiledOpsAsync(ops) {
+    let out = '';
+    for (let i = 0; i < ops.length; i++) {
+        const res = await executeCompiledOpAsync(ops[i]);
+        if (res.output !== '') out += res.output;
+        if (res.error || res.action) return { output: out, error: res.error, action: res.action };
+    }
+    return { output: out, error: null, action: null };
+}
+
+async function executeStatementAsync(stmtRaw, lineNum) {
+    const rawTrimmed = cleanText(stmtRaw);
+    if (rawTrimmed === '') return { output: '', error: null, action: null };
+
     let resolvedInfo = { text: rawTrimmed, tempKeys: [] };
 
     try {
         const preCmdLen = readCommandWordLength(rawTrimmed);
         const preCmdLower = preCmdLen > 0 ? normalizeCommandName(rawTrimmed.slice(0, preCmdLen).toLowerCase()) : '';
-        if (preCmdLower !== 'fun' && preCmdLower !== 'after' && preCmdLower !== 'if' && preCmdLower !== 'elseif' && preCmdLower !== 'else' && preCmdLower !== 'for' && preCmdLower !== 'while') {
-            resolvedInfo = await preResolveUserFunctionsInTextAsync(rawTrimmed);
+        if (state.isGameMode && rawTrimmed.indexOf('(') !== -1 && Object.keys(state.functions).length > 0) {
+            if (preCmdLower !== 'fun' && preCmdLower !== 'after' && preCmdLower !== 'if' && preCmdLower !== 'elseif' && preCmdLower !== 'else' && preCmdLower !== 'for' && preCmdLower !== 'while') {
+                resolvedInfo = await preResolveUserFunctionsInTextAsync(rawTrimmed);
+            }
         }
         const trimmed = cleanText(resolvedInfo.text);
 
-        // 単独のユーザー定義関数呼び出し文 (例: main(), a(), b()) が preResolveUserFunctionsInTextAsync で実行・解決済みの場合は返り値を破棄して正常終了
         if (/^__async_fn_\d+$/.test(trimmed)) {
             return { output: flushFunctionOutput(''), error: null, action: null };
         }
@@ -848,7 +1716,6 @@ async function executeStatementAsync(stmtRaw, lineNum) {
         const firstWordKey = identEnd > 0 ? toCasicKey(trimmed.slice(0, identEnd)) : '';
         const restAfterIdent = identEnd > 0 ? cleanText(trimmed.slice(identEnd)) : '';
 
-        // game モード無効時や日本語・ギリシャ文字・_始まりの関数名による単独呼び出し対応
         if (firstWordKey !== '' && restAfterIdent.startsWith('(') && !COMMAND_KEYWORDS.has(firstWordKey) && Object.prototype.hasOwnProperty.call(state.functions, firstWordKey)) {
             const paren = extractParenHead(restAfterIdent);
             if (paren && paren.after === '') {
@@ -906,13 +1773,10 @@ async function executeStatementAsync(stmtRaw, lineNum) {
             resetKeyTickState();
             updateWatchedVarsOnTick();
             const dueTasks = collectDueAfterTasksOnTick();
-            const afterOut = await executeDueAfterTasksAsync(dueTasks);
-            if (afterOut) {
-                state.outputBuffer += afterOut;
+            if (dueTasks.length > 0) {
+                const afterOut = await executeDueAfterTasksAsync(dueTasks);
+                if (afterOut) state.outputBuffer += afterOut;
             }
-            if (typeof renderMainOutputBox === 'function') renderMainOutputBox();
-            if (typeof renderMemoryUI === 'function') renderMemoryUI();
-            if (typeof syncPopupOutput === 'function') syncPopupOutput();
             return { output: flushFunctionOutput(''), error: null, action: null };
         }
         if (cmdLower === 'frame' && (rest === '' || isSpaceChar(rest[0]))) {
@@ -920,6 +1784,10 @@ async function executeStatementAsync(stmtRaw, lineNum) {
             ensureGameModeForAsync('frame', lineNum);
             state.lastFrameTime = performance.now();
             if (typeof casicCanvas !== 'undefined') casicCanvas.flush();
+            if (!state.isStepMode) {
+                await sleepAsync(0);
+                currentSliceStartTime = performance.now();
+            }
             return { output: flushFunctionOutput(''), error: null, action: null };
         }
         if (cmdLower === 'fetch') {
@@ -980,10 +1848,12 @@ async function executeStatementAsync(stmtRaw, lineNum) {
                 ms = Math.max(0, Math.trunc(toCasicNum(val)));
             }
             if (!state.isStepMode) {
+                if (typeof casicCanvas !== 'undefined') casicCanvas.flush();
                 if (typeof renderMainOutputBox === 'function') renderMainOutputBox();
                 if (typeof renderMemoryUI === 'function') renderMemoryUI();
                 if (typeof syncPopupOutput === 'function') syncPopupOutput();
                 await sleepAsync(ms);
+                currentSliceStartTime = performance.now();
             }
             return { output: flushFunctionOutput(''), error: null, action: null };
         }
@@ -1032,142 +1902,6 @@ async function executeStatementAsync(stmtRaw, lineNum) {
             return { output: flushFunctionOutput(''), error: null, action: null };
         }
 
-        if (cmdLower === 'if') {
-            const paren = extractParenHead(restTrimmed);
-            if (!paren) return { output: '', error: '[Line ' + lineNum + '] if命令の条件括弧が正しくありません', action: null };
-            if (paren.after === '') return { output: '', error: null, action: null };
-            const condResolved = await preResolveUserFunctionsInTextAsync(paren.inside);
-            let condVal = '';
-            try {
-                condVal = evaluateExpression(condResolved.text);
-            } finally {
-                cleanupAsyncTempKeys(condResolved.tempKeys);
-            }
-            const preOut = flushFunctionOutput('');
-            if (isCasicTruthy(condVal)) {
-                const subRes = await executeInlineStatementsAsync(paren.after, lineNum);
-                return { output: preOut + subRes.output, error: subRes.error, action: subRes.action };
-            }
-            return { output: preOut, error: null, action: null };
-        }
-
-        if (cmdLower === 'else' && restTrimmed.startsWith('(')) {
-            const paren = extractParenHead(restTrimmed);
-            if (!paren) return { output: '', error: '[Line ' + lineNum + '] else(b)命令の条件括弧が正しくありません', action: null };
-            if (paren.after === '') return { output: '', error: null, action: null };
-            const condResolved = await preResolveUserFunctionsInTextAsync(paren.inside);
-            let condVal = '';
-            try {
-                condVal = evaluateExpression(condResolved.text);
-            } finally {
-                cleanupAsyncTempKeys(condResolved.tempKeys);
-            }
-            const preOut = flushFunctionOutput('');
-            if (!isCasicTruthy(condVal)) {
-                const subRes = await executeInlineStatementsAsync(paren.after, lineNum);
-                return { output: preOut + subRes.output, error: subRes.error, action: subRes.action };
-            }
-            return { output: preOut, error: null, action: null };
-        }
-
-        if (cmdLower === 'for') {
-            const paren = extractParenHead(restTrimmed);
-            if (!paren) return { output: '', error: '[Line ' + lineNum + '] for命令の括弧が正しくありません', action: null };
-            if (paren.after === '') return { output: '', error: null, action: null };
-            const countResolved = await preResolveUserFunctionsInTextAsync(paren.inside);
-            let spec = null;
-            try {
-                spec = parseForSpecAndEvaluateCount(countResolved.text, lineNum);
-            } finally {
-                cleanupAsyncTempKeys(countResolved.tempKeys);
-            }
-            let totalOut = flushFunctionOutput('');
-            for (let iter = 1; iter <= spec.count; iter++) {
-                if (spec.varName) setVar(spec.varName, iter);
-                
-                if (iter % 50 === 0) {
-                    checkAbort();
-                    await sleepAsync(0);
-                }
-
-                const subRes = await executeInlineStatementsAsync(paren.after, lineNum);
-                totalOut += subRes.output;
-                if (subRes.error) return { output: totalOut, error: subRes.error, action: subRes.action };
-                if (subRes.action) {
-                    if (subRes.action.type === 'break') {
-                        if (subRes.action.count > 1) {
-                            return { output: totalOut, error: null, action: { type: 'break', count: subRes.action.count - 1 } };
-                        }
-                        break;
-                    }
-                    if (subRes.action.type === 'continue') {
-                        if (subRes.action.count > 1) {
-                            return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
-                        }
-                        continue;
-                    }
-                    return { output: totalOut, error: null, action: subRes.action };
-                }
-            }
-            return { output: totalOut, error: null, action: null };
-        }
-
-        if (cmdLower === 'while') {
-            const paren = extractParenHead(restTrimmed);
-            if (!paren) return { output: '', error: '[Line ' + lineNum + '] while命令の括弧が正しくありません', action: null };
-            if (paren.after === '') return { output: '', error: null, action: null };
-            let totalOut = '';
-            let loopCounter = 0;
-            while (true) {
-                loopCounter++;
-                if (loopCounter % 50 === 0) {
-                    checkAbort();
-                    await sleepAsync(0);
-                }
-                const condResolved = await preResolveUserFunctionsInTextAsync(paren.inside);
-                let condVal = '';
-                try {
-                    condVal = evaluateExpression(condResolved.text);
-                } finally {
-                    cleanupAsyncTempKeys(condResolved.tempKeys);
-                }
-                totalOut += flushFunctionOutput('');
-                if (!isCasicTruthy(condVal)) break;
-
-                const subRes = await executeInlineStatementsAsync(paren.after, lineNum);
-                totalOut += subRes.output;
-                if (subRes.error) return { output: totalOut, error: subRes.error, action: subRes.action };
-                if (subRes.action) {
-                    if (subRes.action.type === 'break') {
-                        if (subRes.action.count > 1) {
-                            return { output: totalOut, error: null, action: { type: 'break', count: subRes.action.count - 1 } };
-                        }
-                        break;
-                    }
-                    if (subRes.action.type === 'continue') {
-                        if (subRes.action.count > 1) {
-                            return { output: totalOut, error: null, action: { type: 'continue', count: subRes.action.count - 1 } };
-                        }
-                        continue;
-                    }
-                    return { output: totalOut, error: null, action: subRes.action };
-                }
-            }
-            return { output: totalOut, error: null, action: null };
-        }
-
-        if (cmdLower === 'break' || cmdLower === 'continue') {
-            let count = 1;
-            if (restTrimmed !== '') {
-                const paren = extractParenHead(restTrimmed);
-                const exprStr = paren ? paren.inside : restTrimmed;
-                if (exprStr !== '') {
-                    count = Math.max(1, Math.round(toCasicNum(evaluateExpression(exprStr))));
-                }
-            }
-            return { output: flushFunctionOutput(''), error: null, action: { type: cmdLower, count: count } };
-        }
-
         if (cmdLower === 'in') { executeInCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'charin') { executeCharinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
         if (cmdLower === 'allin') { executeAllinCommand(rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
@@ -1176,10 +1910,7 @@ async function executeStatementAsync(stmtRaw, lineNum) {
         
         if (cmdLower === 'out' || cmdLower === 'put') {
             const outStr = executeOutputCommand(cmdLower, rest);
-            state.outputBuffer += flushFunctionOutput(outStr);
-            if (typeof renderMainOutputBox === 'function') renderMainOutputBox();
-            if (typeof syncPopupOutput === 'function') syncPopupOutput();
-            return { output: '', error: null, action: null };
+            return { output: flushFunctionOutput(outStr), error: null, action: null };
         }
         
         if (cmdLower === 'sort' || cmdLower === 'dsort' || cmdLower === 'rev') { executeSortOrRevCommand(cmdLower, rest); return { output: flushFunctionOutput(''), error: null, action: null }; }
@@ -1201,16 +1932,9 @@ async function executeStatementAsync(stmtRaw, lineNum) {
             return { output: '', error: null, action: { type: 'fin' } };
         }
 
-        if (restTrimmed.startsWith('(') && Object.prototype.hasOwnProperty.call(state.functions, rawCmdLower)) {
-            const paren = extractParenHead(restTrimmed);
-            if (paren && paren.after === '') {
-                const rawArgs = paren.inside !== '' ? splitTopLevelComma(paren.inside) : [];
-                const argResults = rawArgs.map(function(a) { return { value: evaluateExpression(a) }; });
-                await invokeUserDefinedFunctionAsync(state.functions[rawCmdLower], argResults);
-            } else {
-                evaluateExpression(trimmed);
-            }
-            return { output: flushFunctionOutput(''), error: null, action: null };
+        const singleOp = compileSingleStatement(trimmed, lineNum);
+        if (singleOp && singleOp.opType !== 'GENERIC_CMD') {
+            return await executeCompiledOpAsync(singleOp);
         }
 
         return {
@@ -1225,357 +1949,243 @@ async function executeStatementAsync(stmtRaw, lineNum) {
     }
 }
 
-async function executeInlineStatementsAsync(codeStr, lineNum) {
-    const stmts = splitStatementsByColon(codeStr);
-    let out = '';
-    for (let i = 0; i < stmts.length; i++) {
-        const res = await executeStatementAsync(stmts[i], lineNum);
-        out += res.output;
-        if (res.error || res.action) {
-            return { output: out, error: res.error, action: res.action };
-        }
-    }
-    return { output: out, error: null, action: null };
-}
-
-async function evaluateIfBranchAtAsync(block, startBranchIdx, lineNum) {
-    const branches = block.branches;
-    for (let bIdx = startBranchIdx; bIdx < branches.length; bIdx++) {
-        const br = branches[bIdx];
+async function evaluateCompiledIfBranchAsync(compBranches, startBranchIdx, endJumpLine) {
+    for (let bIdx = startBranchIdx; bIdx < compBranches.length; bIdx++) {
+        const br = compBranches[bIdx];
         let isTaken = true;
         if (br.kind !== 'else') {
-            const condResolved = await preResolveUserFunctionsInTextAsync(br.condExpr);
-            try {
-                isTaken = isCasicTruthy(evaluateExpression(condResolved.text));
-            } finally {
-                cleanupAsyncTempKeys(condResolved.tempKeys);
+            if (state.isGameMode && br.hasParen && Object.keys(state.functions).length > 0) {
+                const condResolved = await preResolveUserFunctionsInTextAsync(br.condExpr);
+                try {
+                    isTaken = isCasicTruthy(evaluateExpression(condResolved.text));
+                } finally {
+                    cleanupAsyncTempKeys(condResolved.tempKeys);
+                }
+            } else {
+                isTaken = isCasicTruthy(evaluateCompiledAst(br.condAst));
             }
         }
-        const preOut = flushFunctionOutput('');
+        const preOut = state.funcOutputBuffer !== '' ? flushFunctionOutput('') : '';
         if (isTaken) {
             let inlineRes = { output: preOut, error: null, action: null };
-            if (br.inlineCode && br.inlineCode !== '') {
-                const sub = await executeInlineStatementsAsync(br.inlineCode, startBranchIdx === bIdx ? lineNum : (br.lineIdx + 1));
+            if (br.inlineOps && br.inlineOps.length > 0) {
+                const sub = await executeCompiledOpsAsync(br.inlineOps);
                 inlineRes = { output: preOut + sub.output, error: sub.error, action: sub.action };
             }
             return {
                 taken: true,
-                nextLineIdx: br.lineIdx + 1,
+                nextLineIdx: br.bodyStartLine,
                 evaluateBranchOnNext: false,
                 inlineRes: inlineRes
             };
         }
-        if (bIdx + 1 < branches.length) {
+        if (bIdx + 1 < compBranches.length) {
             return {
                 taken: false,
-                nextLineIdx: branches[bIdx + 1].lineIdx,
+                nextLineIdx: br.nextBranchLine,
                 evaluateBranchOnNext: true,
                 inlineRes: { output: preOut, error: null, action: null }
             };
         }
         return {
             taken: false,
-            nextLineIdx: block.endLine + 1,
+            nextLineIdx: endJumpLine,
             evaluateBranchOnNext: false,
             inlineRes: { output: preOut, error: null, action: null }
         };
     }
     return {
         taken: false,
-        nextLineIdx: block.endLine + 1,
+        nextLineIdx: endJumpLine,
         evaluateBranchOnNext: false,
         inlineRes: { output: '', error: null, action: null }
     };
 }
 
-async function executeLineWithControlFlowAsync(lineIdx, lines, startLineOffset, labelMap, cfStructure, evaluateBranchFlag) {
-    const lineNum = startLineOffset + lineIdx;
-    const info = cfStructure.lineInfos[lineIdx] || { kind: 'normal' };
+async function executeCompiledLineAsync(lineIdx, prog, evaluateBranchFlag) {
+    const cLine = prog.compiledLines[lineIdx];
+    const lineNum = cLine.lineNum;
+    const totalLines = prog.compiledLines.length;
     let lineOutput = '';
     let errors = [];
 
     try {
-        if (info.kind === 'fun_single' || info.kind === 'fun_multi') {
-            state.totalSteps++;
-            return {
-                output: '',
-                errors: errors,
-                nextLineIdx: info.kind === 'fun_multi' ? info.block.endLine + 1 : lineIdx + 1,
-                nextEvalBranch: false,
-                halted: false,
-                stopped: false
-            };
-        }
+        switch (cLine.kind) {
+            case 'fun_single':
+            case 'fun_multi':
+                state.totalSteps++;
+                return { output: '', errors: errors, nextLineIdx: cLine.jumpLine, nextEvalBranch: false, halted: false, stopped: false };
 
-        if (info.kind === 'after_multi') {
-            state.totalSteps++;
-            const specResolved = await preResolveUserFunctionsInTextAsync(info.condExpr);
-            let spec = null;
-            try {
-                spec = parseAfterSpecAndEvaluate(specResolved.text);
-            } finally {
-                cleanupAsyncTempKeys(specResolved.tempKeys);
-            }
-            const bodyLines = lines.slice(lineIdx + 1, info.block.endLine);
-            state.afterTasks.push({
-                remainingTicks: spec.ticks,
-                name: spec.name,
-                isSingleLine: false,
-                inlineCode: '',
-                bodyLines: bodyLines,
-                startLineOffset: startLineOffset + lineIdx + 1,
-                cancelled: false
-            });
-            return {
-                output: flushFunctionOutput(''),
-                errors: errors,
-                nextLineIdx: info.block.endLine + 1,
-                nextEvalBranch: false,
-                halted: false,
-                stopped: false
-            };
-        }
-
-        if (info.kind === 'if_multi') {
-            state.totalSteps++;
-            const branchDecision = await evaluateIfBranchAtAsync(info.block, 0, lineNum);
-            lineOutput += branchDecision.inlineRes.output;
-            if (branchDecision.inlineRes.error) errors.push(branchDecision.inlineRes.error);
-
-            if (branchDecision.inlineRes.action) {
-                return handleActionTransition(branchDecision.inlineRes.action, lineIdx, lineNum, lineOutput, errors, labelMap, cfStructure, lines.length);
-            }
-            return {
-                output: lineOutput,
-                errors: errors,
-                nextLineIdx: branchDecision.nextLineIdx,
-                nextEvalBranch: branchDecision.evaluateBranchOnNext,
-                halted: false,
-                stopped: false
-            };
-        }
-
-        if (info.kind === 'else_cond_multi') {
-            state.totalSteps++;
-            const condResolved = await preResolveUserFunctionsInTextAsync(info.condExpr);
-            let condVal = '';
-            try {
-                condVal = evaluateExpression(condResolved.text);
-            } finally {
-                cleanupAsyncTempKeys(condResolved.tempKeys);
-            }
-            lineOutput += flushFunctionOutput('');
-            if (isCasicTruthy(condVal)) {
-                return {
-                    output: lineOutput,
-                    errors: errors,
-                    nextLineIdx: info.block.endLine + 1,
-                    nextEvalBranch: false,
-                    halted: false,
-                    stopped: false
-                };
-            }
-            return {
-                output: lineOutput,
-                errors: errors,
-                nextLineIdx: lineIdx + 1,
-                nextEvalBranch: false,
-                halted: false,
-                stopped: false
-            };
-        }
-
-        if (info.kind === 'elseif' || info.kind === 'else') {
-            state.totalSteps++;
-            if (!info.block) {
-                return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-            }
-            if (!evaluateBranchFlag) {
-                return {
-                    output: '',
-                    errors: errors,
-                    nextLineIdx: info.block.endLine + 1,
-                    nextEvalBranch: false,
-                    halted: false,
-                    stopped: false
-                };
-            }
-            const branchDecision = await evaluateIfBranchAtAsync(info.block, info.branchIndex, lineNum);
-            lineOutput += branchDecision.inlineRes.output;
-            if (branchDecision.inlineRes.error) errors.push(branchDecision.inlineRes.error);
-
-            if (branchDecision.inlineRes.action) {
-                return handleActionTransition(branchDecision.inlineRes.action, lineIdx, lineNum, lineOutput, errors, labelMap, cfStructure, lines.length);
-            }
-            return {
-                output: lineOutput,
-                errors: errors,
-                nextLineIdx: branchDecision.nextLineIdx,
-                nextEvalBranch: branchDecision.evaluateBranchOnNext,
-                halted: false,
-                stopped: false
-            };
-        }
-
-        if (info.kind === 'for_multi') {
-            state.totalSteps++;
-            const countResolved = await preResolveUserFunctionsInTextAsync(info.condExpr);
-            let spec = null;
-            try {
-                spec = parseForSpecAndEvaluateCount(countResolved.text, lineNum);
-            } finally {
-                cleanupAsyncTempKeys(countResolved.tempKeys);
-            }
-            lineOutput += flushFunctionOutput('');
-            if (spec.count <= 0) {
-                delete state.forStates[lineIdx];
-                return {
-                    output: lineOutput,
-                    errors: errors,
-                    nextLineIdx: info.block.endLine + 1,
-                    nextEvalBranch: false,
-                    halted: false,
-                    stopped: false
-                };
-            }
-            state.forStates[lineIdx] = {
-                current: 1,
-                max: spec.count,
-                varName: spec.varName
-            };
-            if (spec.varName) {
-                setVar(spec.varName, 1);
-            }
-            return {
-                output: lineOutput,
-                errors: errors,
-                nextLineIdx: lineIdx + 1,
-                nextEvalBranch: false,
-                halted: false,
-                stopped: false
-            };
-        }
-
-        if (info.kind === 'while_multi') {
-            state.totalSteps++;
-            const condResolved = await preResolveUserFunctionsInTextAsync(info.condExpr);
-            let condVal = '';
-            try {
-                condVal = evaluateExpression(condResolved.text);
-            } finally {
-                cleanupAsyncTempKeys(condResolved.tempKeys);
-            }
-            lineOutput += flushFunctionOutput('');
-            if (!isCasicTruthy(condVal)) {
-                return {
-                    output: lineOutput,
-                    errors: errors,
-                    nextLineIdx: info.block.endLine + 1,
-                    nextEvalBranch: false,
-                    halted: false,
-                    stopped: false
-                };
-            }
-            return {
-                output: lineOutput,
-                errors: errors,
-                nextLineIdx: lineIdx + 1,
-                nextEvalBranch: false,
-                halted: false,
-                stopped: false
-            };
-        }
-
-        if (info.kind === 'end') {
-            state.totalSteps++;
-            const blk = info.block;
-            if (!blk) {
-                return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-            }
-            if (blk.type === 'if' || blk.type === 'else_cond' || blk.type === 'after' || blk.type === 'fun') {
-                return { output: '', errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
-            }
-            if (blk.type === 'for') {
-                const fState = state.forStates[blk.startLine];
-                if (fState && fState.current < fState.max) {
-                    fState.current += 1;
-                    if (fState.varName) {
-                        setVar(fState.varName, fState.current);
+            case 'after_multi': {
+                state.totalSteps++;
+                let spec = null;
+                if (state.isGameMode && cLine.hasParen && Object.keys(state.functions).length > 0) {
+                    const specResolved = await preResolveUserFunctionsInTextAsync(cLine.condExpr);
+                    try {
+                        spec = parseAfterSpecAndEvaluate(specResolved.text);
+                    } finally {
+                        cleanupAsyncTempKeys(specResolved.tempKeys);
                     }
-                    return {
-                        output: '',
-                        errors: errors,
-                        nextLineIdx: blk.startLine + 1,
-                        nextEvalBranch: false,
-                        halted: false,
-                        stopped: false
-                    };
                 } else {
-                    delete state.forStates[blk.startLine];
-                    return {
-                        output: '',
-                        errors: errors,
-                        nextLineIdx: lineIdx + 1,
-                        nextEvalBranch: false,
-                        halted: false,
-                        stopped: false
-                    };
+                    spec = parseAfterSpecAndEvaluate(cLine.condExpr);
                 }
+                state.afterTasks.push({
+                    remainingTicks: spec.ticks,
+                    name: spec.name,
+                    isSingleLine: false,
+                    inlineCode: '',
+                    bodyLines: cLine.bodyLines,
+                    startLineOffset: cLine.bodyOffset,
+                    cancelled: false
+                });
+                return { output: flushFunctionOutput(''), errors: errors, nextLineIdx: cLine.jumpLine, nextEvalBranch: false, halted: false, stopped: false };
             }
-            if (blk.type === 'while') {
-                return {
-                    output: '',
-                    errors: errors,
-                    nextLineIdx: blk.startLine,
-                    nextEvalBranch: false,
-                    halted: false,
-                    stopped: false
-                };
+
+            case 'if_multi': {
+                state.totalSteps++;
+                const dec = await evaluateCompiledIfBranchAsync(cLine.compBranches, 0, cLine.endJumpLine);
+                lineOutput += dec.inlineRes.output;
+                if (dec.inlineRes.error) errors.push(dec.inlineRes.error);
+                if (dec.inlineRes.action) {
+                    return handleActionTransition(dec.inlineRes.action, lineIdx, lineNum, lineOutput, errors, prog.labelScan.labels, prog.cfStructure, totalLines);
+                }
+                return { output: lineOutput, errors: errors, nextLineIdx: dec.nextLineIdx, nextEvalBranch: dec.evaluateBranchOnNext, halted: false, stopped: false };
+            }
+
+            case 'elseif':
+            case 'else': {
+                state.totalSteps++;
+                if (!cLine.block || !cLine.compBranches || !evaluateBranchFlag) {
+                    return { output: '', errors: errors, nextLineIdx: cLine.endJumpLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                const dec = await evaluateCompiledIfBranchAsync(cLine.compBranches, cLine.branchIndex, cLine.endJumpLine);
+                lineOutput += dec.inlineRes.output;
+                if (dec.inlineRes.error) errors.push(dec.inlineRes.error);
+                if (dec.inlineRes.action) {
+                    return handleActionTransition(dec.inlineRes.action, lineIdx, lineNum, lineOutput, errors, prog.labelScan.labels, prog.cfStructure, totalLines);
+                }
+                return { output: lineOutput, errors: errors, nextLineIdx: dec.nextLineIdx, nextEvalBranch: dec.evaluateBranchOnNext, halted: false, stopped: false };
+            }
+
+            case 'else_cond_multi': {
+                state.totalSteps++;
+                let condVal = 0;
+                if (state.isGameMode && cLine.hasParen && Object.keys(state.functions).length > 0) {
+                    const condResolved = await preResolveUserFunctionsInTextAsync(cLine.condExpr);
+                    try {
+                        condVal = evaluateExpression(condResolved.text);
+                    } finally {
+                        cleanupAsyncTempKeys(condResolved.tempKeys);
+                    }
+                } else {
+                    condVal = evaluateCompiledAst(cLine.condAst);
+                }
+                if (state.funcOutputBuffer !== '') lineOutput += flushFunctionOutput('');
+                if (isCasicTruthy(condVal)) {
+                    return { output: lineOutput, errors: errors, nextLineIdx: cLine.endJumpLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                return { output: lineOutput, errors: errors, nextLineIdx: cLine.bodyStartLine, nextEvalBranch: false, halted: false, stopped: false };
+            }
+
+            case 'for_multi': {
+                state.totalSteps++;
+                const fSpec = cLine.forSpec;
+                if (fSpec.error) throw new Error(fSpec.error);
+                let count = 0;
+                if (state.isGameMode && fSpec.hasParen && Object.keys(state.functions).length > 0) {
+                    const countResolved = await preResolveUserFunctionsInTextAsync(fSpec.countExpr);
+                    try {
+                        count = Math.round(toCasicNum(evaluateExpression(countResolved.text)));
+                    } finally {
+                        cleanupAsyncTempKeys(countResolved.tempKeys);
+                    }
+                } else {
+                    const countVal = evaluateCompiledAst(fSpec.countAst);
+                    count = typeof countVal === 'number' ? Math.round(countVal) : Math.round(toCasicNum(countVal));
+                }
+                if (state.funcOutputBuffer !== '') lineOutput += flushFunctionOutput('');
+                if (count <= 0) {
+                    delete state.forStates[lineIdx];
+                    return { output: lineOutput, errors: errors, nextLineIdx: cLine.endJumpLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                state.forStates[lineIdx] = { current: 1, max: count, varKey: fSpec.varKey };
+                if (fSpec.varKey !== null) setVarByKey(fSpec.varKey, 1);
+                return { output: lineOutput, errors: errors, nextLineIdx: cLine.bodyStartLine, nextEvalBranch: false, halted: false, stopped: false };
+            }
+
+            case 'while_multi': {
+                state.totalSteps++;
+                let condVal = 0;
+                if (state.isGameMode && cLine.hasParen && Object.keys(state.functions).length > 0) {
+                    const condResolved = await preResolveUserFunctionsInTextAsync(cLine.condExpr);
+                    try {
+                        condVal = evaluateExpression(condResolved.text);
+                    } finally {
+                        cleanupAsyncTempKeys(condResolved.tempKeys);
+                    }
+                } else {
+                    condVal = evaluateCompiledAst(cLine.condAst);
+                }
+                if (state.funcOutputBuffer !== '') lineOutput += flushFunctionOutput('');
+                if (!isCasicTruthy(condVal)) {
+                    return { output: lineOutput, errors: errors, nextLineIdx: cLine.endJumpLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                return { output: lineOutput, errors: errors, nextLineIdx: cLine.bodyStartLine, nextEvalBranch: false, halted: false, stopped: false };
+            }
+
+            case 'end': {
+                state.totalSteps++;
+                const bType = cLine.blockType;
+                if (bType === 'for') {
+                    const fState = state.forStates[cLine.startLine];
+                    if (fState && fState.current < fState.max) {
+                        fState.current += 1;
+                        if (fState.varKey !== null) setVarByKey(fState.varKey, fState.current);
+                        return { output: '', errors: errors, nextLineIdx: cLine.startLine + 1, nextEvalBranch: false, halted: false, stopped: false };
+                    }
+                    delete state.forStates[cLine.startLine];
+                    return { output: '', errors: errors, nextLineIdx: cLine.nextLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                if (bType === 'while') {
+                    return { output: '', errors: errors, nextLineIdx: cLine.startLine, nextEvalBranch: false, halted: false, stopped: false };
+                }
+                return { output: '', errors: errors, nextLineIdx: cLine.nextLine, nextEvalBranch: false, halted: false, stopped: false };
+            }
+
+            default: {
+                const ops = cLine.stmtOps;
+                for (let sIdx = 0; sIdx < ops.length; sIdx++) {
+                    const res = await executeCompiledOpAsync(ops[sIdx]);
+                    if (res.output !== '') lineOutput += res.output;
+                    if (res.error) errors.push(res.error);
+                    if (res.action) {
+                        return handleActionTransition(res.action, lineIdx, lineNum, lineOutput, errors, prog.labelScan.labels, prog.cfStructure, totalLines);
+                    }
+                }
+                return { output: lineOutput, errors: errors, nextLineIdx: cLine.nextLine, nextEvalBranch: false, halted: false, stopped: false };
             }
         }
-
-        const statements = splitStatementsByColon(lines[lineIdx]);
-        for (let sIdx = 0; sIdx < statements.length; sIdx++) {
-            const res = await executeStatementAsync(statements[sIdx], lineNum);
-            lineOutput += res.output;
-            if (res.error) errors.push(res.error);
-
-            if (res.action) {
-                return handleActionTransition(res.action, lineIdx, lineNum, lineOutput, errors, labelMap, cfStructure, lines.length);
-            }
-        }
-
-        return {
-            output: lineOutput,
-            errors: errors,
-            nextLineIdx: lineIdx + 1,
-            nextEvalBranch: false,
-            halted: false,
-            stopped: false
-        };
     } catch (e) {
         errors.push('[Line ' + lineNum + '] 実行エラー: ' + e.message);
-        return {
-            output: flushFunctionOutput(lineOutput),
-            errors: errors,
-            nextLineIdx: lineIdx + 1,
-            nextEvalBranch: false,
-            halted: false,
-            stopped: false
-        };
+        return { output: flushFunctionOutput(lineOutput), errors: errors, nextLineIdx: lineIdx + 1, nextEvalBranch: false, halted: false, stopped: false };
     }
+}
+
+// 行番号クリック実行など外部からの単一行実行インターフェース互換用
+async function executeLineWithControlFlowAsync(lineIdx, lines, startLineOffset, labelMap, cfStructure, evaluateBranchFlag) {
+    currentSliceStartTime = performance.now();
+    const prog = (startLineOffset === 1 && lines.length === getMainCodeLinesArray().length)
+        ? getCompiledMainProgram(false)
+        : compileProgramStructure(lines, startLineOffset, false);
+    return await executeCompiledLineAsync(lineIdx, prog, evaluateBranchFlag);
 }
 
 async function runMainCodeSessionAsync(options) {
     const opts = options || {};
-    const lines = getMainCodeLinesArray();
+    const prog = getCompiledMainProgram(true);
+    const totalLines = prog.compiledLines.length;
     let totalOutput = '';
-    let allErrors = [];
-
-    const labelScan = buildLabelMap(lines, 1);
-    const cfStructure = buildControlFlowStructure(lines, 1, true);
-    allErrors = allErrors.concat(labelScan.errors, cfStructure.errors);
-    const labelMap = labelScan.labels;
+    let allErrors = prog.labelScan.errors.concat(prog.cfStructure.errors);
 
     if (typeof opts.startLineIdx === 'number') {
         state.pc = Math.max(0, opts.startLineIdx);
@@ -1585,24 +2195,33 @@ async function runMainCodeSessionAsync(options) {
 
     const endLineIdx = (typeof opts.endLineIdx === 'number')
         ? opts.endLineIdx
-        : (typeof state.runEndLineIdx === 'number' ? state.runEndLineIdx : (lines.length - 1));
+        : (typeof state.runEndLineIdx === 'number' ? state.runEndLineIdx : (totalLines - 1));
     state.runEndLineIdx = endLineIdx;
 
     const maxSteps = (typeof opts.maxSteps === 'number') ? opts.maxSteps : 100000;
     let stepsExecuted = 0;
+    currentSliceStartTime = performance.now();
 
-    while (state.pc >= 0 && state.pc <= endLineIdx && state.pc < lines.length && ((state.isGameMode && !state.isStepMode) || stepsExecuted < maxSteps)) {
+    while (state.pc >= 0 && state.pc <= endLineIdx && state.pc < totalLines && ((state.isGameMode && !state.isStepMode) || stepsExecuted < maxSteps)) {
         checkAbort();
         stepsExecuted++;
-        
-        if (stepsExecuted % 50 === 0) {
+
+        // 時間スライス制御: 4096行遷移ごとに1回だけ経過時間を測り、25msを超えたときだけブラウザに制御を譲る
+        if ((stepsExecuted & 4095) === 0 && performance.now() - currentSliceStartTime > 25) {
+            if (totalOutput !== '') {
+                state.outputBuffer += totalOutput;
+                totalOutput = '';
+                if (typeof renderMainOutputBox === 'function') renderMainOutputBox();
+                if (typeof syncPopupOutput === 'function') syncPopupOutput();
+            }
             await sleepAsync(0);
+            currentSliceStartTime = performance.now();
         }
 
         const currentIdx = state.pc;
-        const stepRes = await executeLineWithControlFlowAsync(currentIdx, lines, 1, labelMap, cfStructure, state.stepEvaluateBranch);
+        const stepRes = await executeCompiledLineAsync(currentIdx, prog, state.stepEvaluateBranch);
 
-        totalOutput += stepRes.output;
+        if (stepRes.output !== '') totalOutput += stepRes.output;
         if (stepRes.errors && stepRes.errors.length > 0) {
             allErrors = allErrors.concat(stepRes.errors);
         }
@@ -1624,7 +2243,7 @@ async function runMainCodeSessionAsync(options) {
         }
     }
 
-    if (!state.isGameMode && stepsExecuted >= 100000 && maxSteps >= 100000 && state.pc <= endLineIdx && state.pc < lines.length && !state.isStopped) {
+    if (!state.isGameMode && stepsExecuted >= 100000 && maxSteps >= 100000 && state.pc <= endLineIdx && state.pc < totalLines && !state.isStopped) {
         allErrors.push('[Line ' + (state.pc + 1) + '] 実行ステップ数が上限(100000回)を超えたため停止しました（無限ループの可能性があります）');
     }
 
@@ -1751,22 +2370,29 @@ async function executeCasicCodeAsync(rawCode, startLineOffset = 1, isSubOrCmd = 
 
     state.warnings = [];
     let totalOutput = '';
-    const labelScan = buildLabelMap(lines, startLineOffset);
-    const cfStructure = buildControlFlowStructure(lines, startLineOffset, true);
-    let allErrors = labelScan.errors.concat(cfStructure.errors);
-    const labelMap = labelScan.labels;
+    const prog = compileProgramStructure(lines, startLineOffset, true);
+    let allErrors = prog.labelScan.errors.concat(prog.cfStructure.errors);
 
     const MAX_LINE_TRANSITIONS = 100000;
     let transitions = 0;
     let lineIdx = 0;
     let evalBranchFlag = false;
+    const totalLines = prog.compiledLines.length;
+    currentSliceStartTime = performance.now();
 
-    while (lineIdx >= 0 && lineIdx < lines.length) {
+    while (lineIdx >= 0 && lineIdx < totalLines) {
         checkAbort();
         transitions++;
-        
-        if (transitions % 50 === 0) {
+
+        if ((transitions & 4095) === 0 && performance.now() - currentSliceStartTime > 25) {
+            if (totalOutput !== '') {
+                state.outputBuffer += totalOutput;
+                totalOutput = '';
+                if (typeof renderMainOutputBox === 'function') renderMainOutputBox();
+                if (typeof syncPopupOutput === 'function') syncPopupOutput();
+            }
             await sleepAsync(0);
+            currentSliceStartTime = performance.now();
         }
 
         if (!state.isGameMode && transitions > MAX_LINE_TRANSITIONS) {
@@ -1775,9 +2401,9 @@ async function executeCasicCodeAsync(rawCode, startLineOffset = 1, isSubOrCmd = 
             break;
         }
 
-        const stepRes = await executeLineWithControlFlowAsync(lineIdx, lines, startLineOffset, labelMap, cfStructure, evalBranchFlag);
+        const stepRes = await executeCompiledLineAsync(lineIdx, prog, evalBranchFlag);
 
-        totalOutput += stepRes.output;
+        if (stepRes.output !== '') totalOutput += stepRes.output;
         if (stepRes.errors.length > 0) {
             allErrors = allErrors.concat(stepRes.errors);
         }

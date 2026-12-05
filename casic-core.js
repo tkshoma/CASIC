@@ -302,10 +302,19 @@ function cleanText(str) {
     return (start === 0 && end === len) ? s : s.slice(start, end);
 }
 
+// ASCII英大文字(A-Z)のみを高速に小文字化し、ギリシャ文字の大文字・小文字は区別して保持する
 function toCasicKey(str) {
-    return cleanText(str).replace(/[A-Z]/g, function(ch) {
-        return String.fromCharCode(ch.charCodeAt(0) + 32);
-    });
+    const s = cleanText(str);
+    let out = '';
+    let lastIdx = 0;
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 65 && c <= 90) {
+            out += s.slice(lastIdx, i) + String.fromCharCode(c + 32);
+            lastIdx = i + 1;
+        }
+    }
+    return lastIdx === 0 ? s : (out + s.slice(lastIdx));
 }
 
 function unescapeCasicString(str) {
@@ -579,6 +588,7 @@ const state = {
     afterTasks: [],
     watchedVars: {},
     asyncTempVars: {},
+    hasAsyncTempVars: false,
     inputPtr: 0,
     customInputText: null,
     cachedInputRaw: null,
@@ -659,8 +669,7 @@ const BUILTIN_FUNCTION_NAMES = new Set([
 const ASSIGN_OPS = ['/.=', '+=', '-=', '&=', '*=', '/=', '%=', '='];
 
 // ==========================================
-// 3. 変数・配列・辞書のスコープ管理とフォーマット
-//    （_始まりは関数内ではローカル、関数外ではグローバルとして扱う）
+// 3. 変数・配列・辞書のスコープ管理と事前正規化キー高速アクセス
 // ==========================================
 
 function toVarStorage(val) {
@@ -682,15 +691,15 @@ function getCurrentCallFrame() {
 function resolveVarScope(rawName) {
     const key = toCasicKey(rawName);
     const frame = getCurrentCallFrame();
-    if (frame && (key.startsWith('_') || frame.paramSet.has(key))) {
+    if (frame && (key.charCodeAt(0) === 95 || frame.paramSet.has(key))) {
         return { isLocal: true, frame: frame, key: key };
     }
     return { isLocal: false, frame: null, key: key };
 }
 
-function getVar(name) {
-    const key = toCasicKey(name);
-    if (Object.prototype.hasOwnProperty.call(state.asyncTempVars, key)) {
+// 事前正規化済みキー (key) による超高速変数取得
+function getVarByKey(key) {
+    if (state.hasAsyncTempVars && Object.prototype.hasOwnProperty.call(state.asyncTempVars, key)) {
         return state.asyncTempVars[key];
     }
     if (key === 'true') return 1;
@@ -700,25 +709,41 @@ function getVar(name) {
         if (key === 'mouse_y') return keyInputState.mouseY;
         if (key === 'mouse_wheel') return keyInputState.mouseWheel;
     }
-    const scope = resolveVarScope(key);
-    if (scope.isLocal) {
-        return Object.prototype.hasOwnProperty.call(scope.frame.locals, scope.key) ? scope.frame.locals[scope.key] : "";
+    const stackLen = state.callStack.length;
+    if (stackLen > 0) {
+        const frame = state.callStack[stackLen - 1];
+        if (key.charCodeAt(0) === 95 || frame.paramSet.has(key)) {
+            const val = frame.locals[key];
+            return val !== undefined ? val : "";
+        }
     }
-    return Object.prototype.hasOwnProperty.call(state.vars, scope.key) ? state.vars[scope.key] : "";
+    const val = state.vars[key];
+    return val !== undefined ? val : "";
+}
+
+// 事前正規化済みキー (key) による超高速変数代入
+function setVarByKey(key, val) {
+    if (key === 'true' || key === 'false') return;
+    if (state.isGameMode && (key === 'mouse_x' || key === 'mouse_y' || key === 'mouse_wheel')) return;
+    const stored = (typeof val === 'number' && Number.isSafeInteger(val)) ? val : toVarStorage(val);
+    const stackLen = state.callStack.length;
+    if (stackLen > 0) {
+        const frame = state.callStack[stackLen - 1];
+        if (key.charCodeAt(0) === 95 || frame.paramSet.has(key)) {
+            frame.locals[key] = stored;
+            return;
+        }
+    }
+    state.vars[key] = stored;
+    state.lastModified = { kind: 'var', key: key };
+}
+
+function getVar(name) {
+    return getVarByKey(toCasicKey(name));
 }
 
 function setVar(name, val) {
-    const key = toCasicKey(name);
-    if (key === 'true' || key === 'false') return;
-    if (state.isGameMode && (key === 'mouse_x' || key === 'mouse_y' || key === 'mouse_wheel')) return;
-    const stored = toVarStorage(val);
-    const scope = resolveVarScope(key);
-    if (scope.isLocal) {
-        scope.frame.locals[scope.key] = stored;
-        return;
-    }
-    state.vars[scope.key] = stored;
-    state.lastModified = { kind: 'var', key: scope.key };
+    setVarByKey(toCasicKey(name), val);
 }
 
 function stripArraySuffix(name) {
@@ -731,37 +756,84 @@ function stripDictSuffix(name) {
     return key.endsWith('{}') ? key.slice(0, -2) : key;
 }
 
-function resolveArrayStore(name) {
-    const key = stripArraySuffix(name);
-    const frame = getCurrentCallFrame();
-    if (frame && key.startsWith('_')) {
+function resolveArrayStoreByKey(key) {
+    const stackLen = state.callStack.length;
+    if (stackLen > 0 && key.charCodeAt(0) === 95) {
+        const frame = state.callStack[stackLen - 1];
         return { isLocal: true, store: frame.localArrays, dictStore: frame.localDicts, key: key };
     }
     return { isLocal: false, store: state.arrays, dictStore: state.dicts, key: key };
 }
 
-function resolveDictStore(name) {
-    const key = stripDictSuffix(name);
-    const frame = getCurrentCallFrame();
-    if (frame && key.startsWith('_')) {
+function resolveDictStoreByKey(key) {
+    const stackLen = state.callStack.length;
+    if (stackLen > 0 && key.charCodeAt(0) === 95) {
+        const frame = state.callStack[stackLen - 1];
         return { isLocal: true, store: frame.localDicts, arrStore: frame.localArrays, key: key };
     }
     return { isLocal: false, store: state.dicts, arrStore: state.arrays, key: key };
 }
 
+function resolveArrayStore(name) {
+    return resolveArrayStoreByKey(stripArraySuffix(name));
+}
+
+function resolveDictStore(name) {
+    return resolveDictStoreByKey(stripDictSuffix(name));
+}
+
+function hasArrayByKey(key) {
+    const info = resolveArrayStoreByKey(key);
+    return Object.prototype.hasOwnProperty.call(info.store, key);
+}
+
+function hasDictByKey(key) {
+    const info = resolveDictStoreByKey(key);
+    return Object.prototype.hasOwnProperty.call(info.store, key);
+}
+
+function getArrayByKey(key) {
+    const info = resolveArrayStoreByKey(key);
+    return Object.prototype.hasOwnProperty.call(info.store, key) ? info.store[key] : [];
+}
+
+function setArrayByKey(key, arr) {
+    const info = resolveArrayStoreByKey(key);
+    if (Object.prototype.hasOwnProperty.call(info.dictStore, key)) {
+        throw new Error('名前 "' + key + '" は既に辞書として使用されているため、配列名と重複できません');
+    }
+    info.store[key] = cloneArrayDeep(Array.isArray(arr) ? arr : [arr]);
+    if (!info.isLocal) {
+        state.lastModified = { kind: 'arr', key: key };
+    }
+}
+
+function getDictByKey(key) {
+    const info = resolveDictStoreByKey(key);
+    return Object.prototype.hasOwnProperty.call(info.store, key) ? info.store[key] : null;
+}
+
+function setDictByKey(key, dictObj) {
+    const info = resolveDictStoreByKey(key);
+    if (Object.prototype.hasOwnProperty.call(info.arrStore, key)) {
+        throw new Error('名前 "' + key + '" は既に配列として使用されているため、辞書名と重複できません');
+    }
+    info.store[key] = cloneDictDeep(dictObj);
+    if (!info.isLocal) {
+        state.lastModified = { kind: 'dict', key: key };
+    }
+}
+
 function hasArray(name) {
-    const info = resolveArrayStore(name);
-    return Object.prototype.hasOwnProperty.call(info.store, info.key);
+    return hasArrayByKey(stripArraySuffix(name));
 }
 
 function hasDict(name) {
-    const info = resolveDictStore(name);
-    return Object.prototype.hasOwnProperty.call(info.store, info.key);
+    return hasDictByKey(stripDictSuffix(name));
 }
 
 function getArray(name) {
-    const info = resolveArrayStore(name);
-    return Object.prototype.hasOwnProperty.call(info.store, info.key) ? info.store[info.key] : [];
+    return getArrayByKey(stripArraySuffix(name));
 }
 
 function cloneArrayDeep(arr) {
@@ -770,14 +842,7 @@ function cloneArrayDeep(arr) {
 }
 
 function setArray(name, arr) {
-    const info = resolveArrayStore(name);
-    if (Object.prototype.hasOwnProperty.call(info.dictStore, info.key)) {
-        throw new Error('名前 "' + info.key + '" は既に辞書として使用されているため、配列名と重複できません');
-    }
-    info.store[info.key] = cloneArrayDeep(Array.isArray(arr) ? arr : [arr]);
-    if (!info.isLocal) {
-        state.lastModified = { kind: 'arr', key: info.key };
-    }
+    setArrayByKey(stripArraySuffix(name), arr);
 }
 
 function isPlainDictObject(val) {
@@ -799,19 +864,11 @@ function cloneDictDeep(dictObj) {
 }
 
 function getDict(name) {
-    const info = resolveDictStore(name);
-    return Object.prototype.hasOwnProperty.call(info.store, info.key) ? info.store[info.key] : null;
+    return getDictByKey(stripDictSuffix(name));
 }
 
 function setDict(name, dictObj) {
-    const info = resolveDictStore(name);
-    if (Object.prototype.hasOwnProperty.call(info.arrStore, info.key)) {
-        throw new Error('名前 "' + info.key + '" は既に配列として使用されているため、辞書名と重複できません');
-    }
-    info.store[info.key] = cloneDictDeep(dictObj);
-    if (!info.isLocal) {
-        state.lastModified = { kind: 'dict', key: info.key };
-    }
+    setDictByKey(stripDictSuffix(name), dictObj);
 }
 
 function formatFloatStorage(num) {
