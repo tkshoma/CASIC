@@ -83,8 +83,68 @@ function ensureGameModeForAsync(cmdName, lineNum) {
 }
 
 // ==========================================
-// 2. 辞書・配列・変数の代入命令
+// 2. 動的変数(var)・辞書・配列・変数の代入命令
 // ==========================================
+
+function tryExecuteDynamicVarAssignment(trimmed) {
+    if (!trimmed || trimmed.length < 5) return null;
+    if (trimmed.slice(0, 3).toLowerCase() !== 'var') return null;
+
+    const afterVar = trimmed.slice(3);
+    if (afterVar.length === 0 || (!isSpaceChar(afterVar[0]) && afterVar[0] !== '(')) return null;
+
+    const paren = extractParenHead(afterVar);
+    if (!paren) return null;
+
+    const op = matchAssignmentOp(paren.after);
+    if (!op) return null;
+
+    const varKey = validateDynamicVarName(evaluateExpression(paren.inside));
+    const rhsRaw = cleanText(paren.after.slice(op.length));
+    const currentVal = getVarByKey(varKey);
+
+    if (op === '=') {
+        const val = rhsRaw === '' ? "" : evaluateExpression(rhsRaw);
+        setVarByKey(varKey, val);
+        return { executed: true };
+    }
+    if (op === '+=') {
+        const rhsVal = rhsRaw === '' ? 1 : evaluateExpression(rhsRaw);
+        setVarByKey(varKey, applyNumericBinaryOp(currentVal, rhsVal, '+'));
+        return { executed: true };
+    }
+    if (op === '-=') {
+        const rhsVal = rhsRaw === '' ? 1 : evaluateExpression(rhsRaw);
+        setVarByKey(varKey, applyNumericBinaryOp(currentVal, rhsVal, '-'));
+        return { executed: true };
+    }
+    if (op === '&=') {
+        const rhsVal = rhsRaw === '' ? "" : evaluateExpression(rhsRaw);
+        setVarByKey(varKey, toDisplayString(currentVal) + toDisplayString(rhsVal));
+        return { executed: true };
+    }
+    if (op === '*=') {
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
+        setVarByKey(varKey, applyNumericBinaryOp(currentVal, rhsVal, '*'));
+        return { executed: true };
+    }
+    if (op === '/=') {
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
+        setVarByKey(varKey, applyNumericBinaryOp(currentVal, rhsVal, '/'));
+        return { executed: true };
+    }
+    if (op === '/.=') {
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
+        setVarByKey(varKey, applyNumericBinaryOp(currentVal, rhsVal, '/.'));
+        return { executed: true };
+    }
+    if (op === '%=') {
+        const rhsVal = rhsRaw === '' ? 0 : evaluateExpression(rhsRaw);
+        setVarByKey(varKey, applyNumericBinaryOp(currentVal, rhsVal, '%'));
+        return { executed: true };
+    }
+    return null;
+}
 
 function tryExecuteDictBraceAssignment(trimmed, lineNum) {
     let i = 0;
@@ -821,13 +881,13 @@ function executeFetchCommand(restRaw, lineNum) {
     const parsed = parseCommandOptionAndTarget(restRaw);
     const args = splitCommandTargetArgs(parsed.targetStr);
     if (args.length < 2) throw new Error('fetch命令には代入先の変数とURLを指定してください');
-    
+
     const varName = cleanText(args[0]);
     if (!isValidVarIdentifier(varName)) {
         throw new Error('fetch命令の代入先には有効な変数名を指定してください: ' + varName);
     }
     const urlStr = toDisplayString(evaluateExpression(args[1]));
-    
+
     let isSync = true;
     if (parsed.optStr !== null && parsed.optStr !== '') {
         isSync = isCasicTruthy(evaluateExpression(parsed.optStr));
@@ -1145,7 +1205,7 @@ function executeOutputCommand(cmdLower, restRaw) {
 }
 
 // ==========================================
-// 5. 描画・音声命令（g_*, a_*）の実行（hd 高解像度オーバーレイ対応）
+// 5. 描画・音声命令（g_*, a_*）の実行（ルート相対パス・hd オーバーレイ対応）
 // ==========================================
 
 const activeAudios = { _list: [] };
@@ -1154,7 +1214,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
     if (cmdLower.startsWith('g_') && typeof casicCanvas !== 'undefined') {
         casicCanvas.show();
     }
-    
+
     const parsed = parseCommandOptionAndTarget(restRaw);
     const args = splitCommandTargetArgs(parsed.targetStr);
     const offCtx = typeof casicCanvas !== 'undefined' ? casicCanvas.getOffscreenCtx() : null;
@@ -1172,7 +1232,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         if (expr === undefined || expr === null || cleanText(expr) === '') return def;
         return toCasicNum(evaluateExpression(expr));
     }
-    
+
     function str(expr, def) {
         if (expr === undefined || expr === null || cleanText(expr) === '') return def;
         return toDisplayString(evaluateExpression(expr));
@@ -1190,7 +1250,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         if (typeof casicCanvas !== 'undefined') casicCanvas.clear(str(args[0], "#ffffff"));
         return;
     }
-    
+
     if (!offCtx && cmdLower.startsWith('g_')) return;
 
     if (cmdLower === 'g_line') {
@@ -1317,7 +1377,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         casicCanvas.drawSharp(alpha, function(targetCtx) {
             targetCtx.translate(casicCanvas.transformX(x), casicCanvas.transformY(y));
             targetCtx.rotate(rot * Math.PI / 180);
-            
+
             if (fill) targetCtx.fillStyle = color;
             else {
                 targetCtx.strokeStyle = color;
@@ -1381,7 +1441,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
 
             targetCtx.beginPath();
             targetCtx.ellipse(0, 0, w / 2, h / 2, 0, 0, 2 * Math.PI);
-            
+
             if (fill) {
                 targetCtx.fillStyle = color;
                 targetCtx.fill();
@@ -1450,7 +1510,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         offCtx.rotate(rot * Math.PI / 180);
         offCtx.scale(flipx ? -1 : 1, flipy ? -1 : 1);
         offCtx.drawImage(img, clipX, clipY, clipW, clipH, -cx, -(h - cy), w, h);
-        
+
         offCtx.restore();
         return;
     }
@@ -1465,14 +1525,14 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         const color = d['color'] !== undefined ? String(d['color']) : '#000000';
         const alpha = d['alpha'] !== undefined ? Number(d['alpha']) : 1;
         const rot = Number(d['rot']) || 0;
-        
+
         const alignStr = String(d['align'] || 'left').toLowerCase();
         const valignStr = String(d['valign'] || 'up').toLowerCase();
-        
+
         let hAlign = 'left';
         if (alignStr === 'middle' || alignStr === 'center') hAlign = 'center';
         if (alignStr === 'right') hAlign = 'right';
-        
+
         let vAlign = 'top';
         if (valignStr === 'up') vAlign = 'top';
         if (valignStr === 'middle' || valignStr === 'center') vAlign = 'middle';
@@ -1486,7 +1546,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
 
             targetCtx.translate(x, casicCanvas.getHeight() - y);
             targetCtx.rotate(rot * Math.PI / 180);
-            
+
             const wLimit = d['w'] !== undefined && d['w'] !== '' && d['w'] !== '∞' ? Number(d['w']) : Infinity;
             const lineH = d['h'] !== undefined && d['h'] !== '' ? Number(d['h']) : size * 1.3;
 
@@ -1548,7 +1608,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         audio.loop = loop;
         audio.playbackRate = Math.max(0.1, Math.min(16, pitch));
         audio.currentTime = startSec;
-        
+
         if (endSec !== null) {
             audio.addEventListener('timeupdate', function handleTime() {
                 if (audio.currentTime >= endSec) {
@@ -1564,10 +1624,13 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
 
         audio.play().catch(e => console.warn("Audio play failed", e));
         if (!Array.isArray(activeAudios._list)) activeAudios._list = [];
+        const normRaw = (typeof casicFs !== 'undefined' && casicFs.normalizeRelPath)
+            ? casicFs.normalizeRelPath(s1).toLowerCase()
+            : cleanText(s1).toLowerCase();
         activeAudios._list.push({
             audio: audio,
-            file: (audioAsset.key || s1).toLowerCase(),
-            rawFile: cleanText(s1).toLowerCase(),
+            file: (audioAsset.key || normRaw).toLowerCase(),
+            rawFile: normRaw,
             tag: s2
         });
         return;
@@ -1583,9 +1646,11 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
             activeAudios._list = [];
         } else {
             const isExt = /\.(wav|mp3|ogg|m4a|aac|flac|opus|webm)$/i.test(s);
-            const sLower = s.toLowerCase();
+            const sNorm = (typeof casicFs !== 'undefined' && casicFs.normalizeRelPath)
+                ? casicFs.normalizeRelPath(s).toLowerCase()
+                : s.toLowerCase();
             activeAudios._list = activeAudios._list.filter(function(item) {
-                const hit = isExt ? (item.file === sLower || item.rawFile === sLower) : (item.tag === s);
+                const hit = isExt ? (item.file === sNorm || item.rawFile === sNorm) : (item.tag === s);
                 if (hit) item.audio.pause();
                 return !hit;
             });

@@ -256,7 +256,7 @@ function extractParenHead(str) {
 }
 
 // ==========================================
-// 3. 式のトークナイザ & ASTプリコンパイラ（処理順 1〜15）
+// 3. 式のトークナイザ & ASTプリコンパイラ（処理順 1〜15 + フォルダ名前空間ドット呼び出し）
 // ==========================================
 
 function tokenizeExpression(exprStr) {
@@ -504,21 +504,29 @@ function tokenizeExpression(exprStr) {
             while (end < len && isIdentPartChar(exprStr[end])) {
                 end++;
             }
-            let word = exprStr.slice(i, end);
-            let lower = toCasicKey(word);
+
+            // フォルダ階層ドット連結 (folder1.folder2.func) または rand.() / hrand.()
+            while (end < len && exprStr[end] === '.') {
+                if (end + 1 < len && isVarStartChar(exprStr[end + 1])) {
+                    let segEnd = end + 2;
+                    while (segEnd < len && isIdentPartChar(exprStr[segEnd])) segEnd++;
+                    end = segEnd;
+                } else {
+                    let look = end + 1;
+                    while (look < len && isSpaceChar(exprStr[look])) look++;
+                    const curLower = toCasicKey(exprStr.slice(i, end));
+                    if (exprStr[look] === '(' && (curLower === 'rand' || curLower === 'hrand' || curLower === 'randh')) {
+                        end++;
+                    }
+                    break;
+                }
+            }
+
+            const word = exprStr.slice(i, end);
+            const lower = toCasicKey(word);
 
             if (word === '_') {
                 throw new Error('"_" 単体を変数名として使用することはできません');
-            }
-
-            if (exprStr[end] === '.') {
-                let look = end + 1;
-                while (look < len && isSpaceChar(exprStr[look])) look++;
-                if (exprStr[look] === '(' && (lower === 'rand' || lower === 'hrand' || lower === 'randh')) {
-                    word = word + '.';
-                    lower = lower + '.';
-                    end = end + 1;
-                }
             }
 
             const prevHasSpace = (i > 0 && isSpaceChar(exprStr[i - 1]));
@@ -1203,7 +1211,6 @@ function evalAstNodeFull(node) {
     }
 }
 
-// 値のみを高速に取得するホットパス関数（余分なラッパーオブジェクト生成を最小化）
 function evalAstNodeValue(node) {
     switch (node.kind) {
         case 'LIT':

@@ -64,8 +64,12 @@ function replaceEditorRangeWithUndo(textarea, start, end, insertStr, newSelStart
 // ==========================================
 
 function switchVirtualTab(tabName) {
-    const validTabs = ['code', 'func', 'import', 'settings'];
+    const validTabs = ['code', 'settings', 'js'];
     if (validTabs.indexOf(tabName) === -1) return;
+
+    if (typeof casicFs !== 'undefined') {
+        casicFs.saveActiveEditorContent();
+    }
 
     currentActiveTab = tabName;
 
@@ -86,12 +90,12 @@ function switchVirtualTab(tabName) {
     if (tabName === 'code') {
         syncMainFunctions();
         if (editorUpdateCallbacks['code']) editorUpdateCallbacks['code']();
-    } else if (tabName === 'func') {
-        if (editorUpdateCallbacks['func-code']) editorUpdateCallbacks['func-code']();
-    } else if (tabName === 'import' && typeof renderAllAssetLists === 'function') {
-        renderAllAssetLists();
     } else if (tabName === 'settings') {
         syncSettingsModalInputs();
+    } else if (tabName === 'js') {
+        if (typeof refreshTranspiledJsUI === 'function') {
+            refreshTranspiledJsUI();
+        }
     }
 }
 
@@ -133,10 +137,8 @@ function applyEditorCssVars() {
     document.documentElement.style.setProperty('--editor-font-size', fontSize + 'px');
 
     const codeLabel = document.getElementById('code-font-size-label');
-    const funcLabel = document.getElementById('func-font-size-label');
     const settingFontInput = document.getElementById('setting-editor-font-size');
     if (codeLabel) codeLabel.textContent = fontSize + 'px';
-    if (funcLabel) funcLabel.textContent = fontSize + 'px';
     if (settingFontInput) settingFontInput.value = String(fontSize);
 
     if (typeof popupWindows !== 'undefined') {
@@ -276,18 +278,6 @@ function closeSettingsModal() {
     switchVirtualTab('code');
 }
 
-function openImportModal() {
-    switchVirtualTab('import');
-}
-
-function closeImportModal() {
-    if (typeof previewAudioElement !== 'undefined' && previewAudioElement) {
-        previewAudioElement.pause();
-        previewAudioElement = null;
-    }
-    switchVirtualTab('code');
-}
-
 // ==========================================
 // 1.5 検索・置換バー ＆ 同一文字列ハイライト機能
 // ==========================================
@@ -415,8 +405,9 @@ function replaceSingleMatch(editorId) {
         textarea.setSelectionRange(nextIdx, nextIdx + needle.length);
     }
 
+    if (editorId === 'code' && typeof casicFs !== 'undefined') casicFs.saveActiveEditorContent();
     onFindInputChanged(editorId);
-    if (editorId === 'func-code') syncMainFunctions();
+    syncMainFunctions();
     if (editorId === 'code' && typeof syncPopupCode === 'function') syncPopupCode();
     scrollCaretIntoView(textarea);
 }
@@ -436,8 +427,9 @@ function replaceAllMatches(editorId) {
 
     const newText = text.split(needle).join(replacement);
     replaceEditorRangeWithUndo(textarea, 0, text.length, newText, newText.length, newText.length);
+    if (editorId === 'code' && typeof casicFs !== 'undefined') casicFs.saveActiveEditorContent();
     onFindInputChanged(editorId);
-    if (editorId === 'func-code') syncMainFunctions();
+    syncMainFunctions();
     if (editorId === 'code' && typeof syncPopupCode === 'function') syncPopupCode();
     scrollCaretIntoView(textarea);
 }
@@ -496,7 +488,7 @@ function getActiveHighlightQueryForEditor(textarea) {
 }
 
 // ==========================================
-// 2. 予測変換（サジェスト機能）エンジン
+// 2. 予測変換（サジェスト機能）エンジン（マルチファイル＆名前空間関数対応）
 // ==========================================
 
 const suggestState = {
@@ -511,10 +503,6 @@ const suggestState = {
 };
 
 function getTargetSuggestBar() {
-    if (suggestState.activeEditor && suggestState.activeEditor.id === 'func-code') {
-        const funcBar = document.getElementById('func-suggest-bar');
-        if (funcBar) return funcBar;
-    }
     return document.getElementById('suggest-bar');
 }
 
@@ -528,17 +516,19 @@ function isKnownDictNameSafe(name) {
     return Object.prototype.hasOwnProperty.call(state.dicts, key);
 }
 
-function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
+function extractSymbolsFromStatement(stmtRaw, varMap, funcSet, namespacePrefix) {
     const stmt = cleanText(stmtRaw);
     if (!stmt) return;
 
     if (stmt.length > 4 && stmt.slice(0, 3).toLowerCase() === 'fun' && isSpaceChar(stmt[3])) {
         const parsedFun = parseFunHeader(stmt.slice(4));
         if (!parsedFun.error) {
+            const fullKey = namespacePrefix ? (namespacePrefix + '.' + parsedFun.funcNameLower) : parsedFun.funcNameLower;
+            funcSet.add(fullKey);
             funcSet.add(parsedFun.funcNameLower);
             parsedFun.params.forEach(function(p) { varMap.set(toCasicKey(p), p); });
             if (parsedFun.inlineCode) {
-                extractSymbolsFromStatement(parsedFun.inlineCode, varMap, funcSet);
+                extractSymbolsFromStatement(parsedFun.inlineCode, varMap, funcSet, namespacePrefix);
             }
         }
         return;
@@ -559,7 +549,7 @@ function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
                     varMap.set(toCasicKey(vName), vName);
                 }
                 if (paren.after) {
-                    extractSymbolsFromStatement(paren.after, varMap, funcSet);
+                    extractSymbolsFromStatement(paren.after, varMap, funcSet, namespacePrefix);
                 }
                 return;
             }
@@ -568,13 +558,13 @@ function extractSymbolsFromStatement(stmtRaw, varMap, funcSet) {
         if (rawCmd === 'if' || rawCmd === 'elseif' || rawCmd === 'while' || rawCmd === 'after' || (rawCmd === 'else' && restAfterCmd.startsWith('('))) {
             const paren = extractParenHead(restAfterCmd);
             if (paren && paren.after) {
-                extractSymbolsFromStatement(paren.after, varMap, funcSet);
+                extractSymbolsFromStatement(paren.after, varMap, funcSet, namespacePrefix);
                 return;
             }
         }
 
         if (rawCmd === 'else' && restAfterCmd !== '' && matchAssignmentOp(restAfterCmd) === null) {
-            extractSymbolsFromStatement(restAfterCmd, varMap, funcSet);
+            extractSymbolsFromStatement(restAfterCmd, varMap, funcSet, namespacePrefix);
             return;
         }
 
@@ -648,15 +638,33 @@ function collectCodeSymbols() {
         Object.keys(state.dicts).forEach(function(k) { varMap.set(toCasicKey(k) + '{}', k + '{}'); });
         Object.keys(state.functions).forEach(function(k) { funcSet.add(toCasicKey(k)); });
 
-        const editorIds = ['func-code', 'code', 'sub-code1', 'sub-code2'];
-        for (let eIdx = 0; eIdx < editorIds.length; eIdx++) {
-            const el = document.getElementById(editorIds[eIdx]);
+        const activeFile = (typeof casicFs !== 'undefined') ? casicFs.getActiveCasicFile() : null;
+        const activeNs = activeFile ? (activeFile.namespacePrefix || '') : '';
+
+        if (typeof casicFs !== 'undefined') {
+            const allFiles = casicFs.getAllCasicFiles();
+            for (let fIdx = 0; fIdx < allFiles.length; fIdx++) {
+                const fileObj = allFiles[fIdx];
+                const ns = fileObj.namespacePrefix || '';
+                const lines = String(fileObj.content || '').split('\n');
+                for (let lIdx = 0; lIdx < lines.length; lIdx++) {
+                    const stmts = splitStatementsByColon(lines[lIdx]);
+                    for (let sIdx = 0; sIdx < stmts.length; sIdx++) {
+                        extractSymbolsFromStatement(stmts[sIdx], varMap, funcSet, ns === activeNs ? '' : ns);
+                    }
+                }
+            }
+        }
+
+        const subIds = ['sub-code1', 'sub-code2'];
+        for (let eIdx = 0; eIdx < subIds.length; eIdx++) {
+            const el = document.getElementById(subIds[eIdx]);
             if (!el) continue;
             const lines = String(el.value).split('\n');
             for (let lIdx = 0; lIdx < lines.length; lIdx++) {
                 const stmts = splitStatementsByColon(lines[lIdx]);
                 for (let sIdx = 0; sIdx < stmts.length; sIdx++) {
-                    extractSymbolsFromStatement(stmts[sIdx], varMap, funcSet);
+                    extractSymbolsFromStatement(stmts[sIdx], varMap, funcSet, '');
                 }
             }
         }
@@ -721,12 +729,9 @@ function analyzeCursorSuggestContext(text, cursorPos) {
     }
 
     let wordStartInLine = lineBeforeCursor.length;
-    if (wordStartInLine > 0 && lineBeforeCursor[wordStartInLine - 1] === '.') {
-        wordStartInLine--;
-    }
     while (wordStartInLine > 0) {
         const prevCh = lineBeforeCursor[wordStartInLine - 1];
-        if (isVarStartChar(prevCh) || isIdentPartChar(prevCh) || isDigitChar(prevCh)) {
+        if (isVarStartChar(prevCh) || isIdentPartChar(prevCh) || isDigitChar(prevCh) || prevCh === '.') {
             wordStartInLine--;
         } else {
             break;
@@ -780,6 +785,26 @@ function buildSuggestionsList(prefix, contextType) {
             });
         });
 
+        rawItems.push({
+            key: 'var',
+            display: '[c]var()',
+            insertText: 'var()',
+            isFunc: true,
+            typeOrder: 1,
+            colorClass: 'kind-cyan'
+        });
+
+        symbols.funcSet.forEach(function(fn) {
+            rawItems.push({
+                key: toCasicKey(fn),
+                display: '[f]' + fn + '()',
+                insertText: fn + '()',
+                isFunc: true,
+                typeOrder: 2,
+                colorClass: 'kind-cyan'
+            });
+        });
+
         symbols.varMap.forEach(function(origName, mapKey) {
             if (mapKey === 'true' || mapKey === 'false' || mapKey === 'mouse_x' || mapKey === 'mouse_y' || mapKey === 'mouse_wheel') return;
             const pureKey = mapKey.replace(/\[\]$/, '').replace(/\{\}$/, '');
@@ -789,7 +814,7 @@ function buildSuggestionsList(prefix, contextType) {
                 display: '[v]' + origName,
                 insertText: origName,
                 isFunc: false,
-                typeOrder: 2,
+                typeOrder: 3,
                 colorClass: 'kind-orange'
             });
         });
@@ -881,6 +906,11 @@ function renderSuggestBar() {
 function updateSuggestionsForEditor(textarea) {
     if (!textarea || suggestState.isCycling) return;
 
+    if (textarea.id === 'code' && typeof casicFs !== 'undefined') {
+        const actNode = casicFs.getActiveFileNode();
+        if (actNode && actNode.assetKind !== 'casic') return;
+    }
+
     suggestState.activeEditor = textarea;
     const bar = getTargetSuggestBar();
     const ctx = analyzeCursorSuggestContext(textarea.value, textarea.selectionStart);
@@ -941,6 +971,9 @@ function applySuggestionByIndex(textarea, index, updateEditorCallback) {
     suggestState.selectedIndex = index;
     suggestState.isCycling = true;
 
+    if (textarea.id === 'code' && typeof casicFs !== 'undefined') {
+        casicFs.saveActiveEditorContent();
+    }
     if (typeof updateEditorCallback === 'function') {
         updateEditorCallback();
     }
@@ -1049,6 +1082,8 @@ function analyzeBlockNestingForHighlight(lines) {
 function highlightCasic(text, cursorPos = -1) {
     const lines = String(text).split('\n');
     const blockMetaByLine = analyzeBlockNestingForHighlight(lines);
+    const activeFile = (typeof casicFs !== 'undefined') ? casicFs.getActiveCasicFile() : null;
+    const activeNs = activeFile ? (activeFile.namespacePrefix || '') : '';
 
     let activeGroupId = -1;
     if (cursorPos >= 0) {
@@ -1152,8 +1187,8 @@ function highlightCasic(text, cursorPos = -1) {
             }
 
             if (isVarStartChar(ch)) {
-                let end = i + 1;
-                while (end < line.length && isIdentPartChar(line[end])) end++;
+                const pathLen = (typeof readFunctionPathLength === 'function') ? readFunctionPathLength(line.slice(i)) : 1;
+                let end = i + Math.max(1, pathLen);
                 const word = line.slice(i, end);
                 const lower = toCasicKey(word);
 
@@ -1185,7 +1220,7 @@ function highlightCasic(text, cursorPos = -1) {
                 if (!isFollowedByAssign && COMMAND_KEYWORDS.has(lower) && (!isFollowedByParen || lower === 'if' || lower === 'elseif' || lower === 'else' || lower === 'for' || lower === 'while' || lower === 'after' || lower === 'break' || lower === 'continue' || wasStmtStart)) {
                     result += '<span style="color: #569cd6; font-weight: bold;">' + escapeHtml(word) + '</span>';
                     isExprStart = true;
-                } else if (isFollowedByParen && (BUILTIN_FUNCTION_NAMES.has(lower) || Object.prototype.hasOwnProperty.call(state.functions, lower))) {
+                } else if (isFollowedByParen && (BUILTIN_FUNCTION_NAMES.has(lower) || resolveUserFunction(lower, activeNs))) {
                     result += '<span style="color: #dcdcaa;">' + escapeHtml(word) + '</span>';
                     isExprStart = true;
                 } else if (lower === 'true' || lower === 'false' || lower === 'mouse_x' || lower === 'mouse_y' || lower === 'mouse_wheel' || lower === 'and' || lower === 'xor' || lower === 'or') {
@@ -1274,9 +1309,7 @@ function scrollCaretIntoView(textarea) {
         editorBody.scrollTop = Math.max(0, caretBottom - viewHeight + padTop);
     }
 
-    const gutter = (textarea.id === 'code')
-        ? document.getElementById('line-numbers')
-        : (textarea.id === 'func-code' ? document.getElementById('func-line-numbers') : null);
+    const gutter = (textarea.id === 'code') ? document.getElementById('line-numbers') : null;
     if (gutter) {
         gutter.scrollTop = editorBody.scrollTop;
     }
@@ -1287,10 +1320,16 @@ function updateLineNumbers() {
     const gutter = document.getElementById('line-numbers');
     if (!textarea || !gutter) return;
     const lineCount = textarea.value.split('\n').length;
+    const activeNode = (typeof casicFs !== 'undefined') ? casicFs.getActiveFileNode() : null;
+    const isCasicFile = !activeNode || activeNode.assetKind === 'casic';
     let html = '';
     for (let i = 1; i <= lineCount; i++) {
-        const activeClass = (state.pc === i - 1) ? ' active-line' : '';
-        html += '<div class="line-num' + activeClass + '" onclick="runClickedLine(' + (i - 1) + ')" title="' + i + '行目だけを実行">' + i + '</div>';
+        const activeClass = (isCasicFile && state.pc === i - 1) ? ' active-line' : '';
+        if (isCasicFile) {
+            html += '<div class="line-num' + activeClass + '" onclick="runClickedLine(' + (i - 1) + ')" title="' + i + '行目だけを実行">' + i + '</div>';
+        } else {
+            html += '<div class="line-num">' + i + '</div>';
+        }
     }
     gutter.innerHTML = html;
 }
@@ -1298,27 +1337,6 @@ function updateLineNumbers() {
 function updateCodeStats() {
     const textarea = document.getElementById('code');
     const stats = document.getElementById('code-stats');
-    if (textarea && stats) {
-        const lines = textarea.value.split('\n').length;
-        stats.innerText = 'Lines: ' + lines + ' | Length: ' + textarea.value.length + ' | Pos: ' + textarea.selectionStart;
-    }
-}
-
-function updateFuncLineNumbers() {
-    const textarea = document.getElementById('func-code');
-    const gutter = document.getElementById('func-line-numbers');
-    if (!textarea || !gutter) return;
-    const lineCount = textarea.value.split('\n').length;
-    let html = '';
-    for (let i = 1; i <= lineCount; i++) {
-        html += '<div class="line-num">' + i + '</div>';
-    }
-    gutter.innerHTML = html;
-}
-
-function updateFuncCodeStats() {
-    const textarea = document.getElementById('func-code');
-    const stats = document.getElementById('func-code-stats');
     if (textarea && stats) {
         const lines = textarea.value.split('\n').length;
         stats.innerText = 'Lines: ' + lines + ' | Length: ' + textarea.value.length + ' | Pos: ' + textarea.selectionStart;
@@ -1339,18 +1357,31 @@ function shouldAddExtraBlockIndent(lineBeforeCursor, lineAfterCursor) {
     return false;
 }
 
-function setupEditor(id, isMain = false, isFuncEditor = false) {
+function setupEditor(id, isMain = false) {
     const textarea = document.getElementById(id);
     const highlightDiv = document.getElementById(id + '-highlight');
     const matchDiv = document.getElementById(id + '-match-highlight');
-    const gutter = isMain ? document.getElementById('line-numbers') : (isFuncEditor ? document.getElementById('func-line-numbers') : null);
+    const gutter = isMain ? document.getElementById('line-numbers') : null;
     const editorBody = textarea ? textarea.parentElement : null;
-    const allowScrollBeyond = (isMain || isFuncEditor);
+    const allowScrollBeyond = isMain;
 
     if (!textarea || !highlightDiv || !editorBody) return;
 
     const update = function() {
-        highlightDiv.innerHTML = highlightCasic(textarea.value, textarea.selectionStart);
+        let isPlainText = false;
+        if (isMain && typeof casicFs !== 'undefined') {
+            const actNode = casicFs.getActiveFileNode();
+            if (actNode && actNode.assetKind !== 'casic') {
+                isPlainText = true;
+            }
+        }
+
+        if (isPlainText) {
+            highlightDiv.innerHTML = escapeHtml(textarea.value) + (textarea.value.endsWith('\n') ? ' ' : '');
+        } else {
+            highlightDiv.innerHTML = highlightCasic(textarea.value, textarea.selectionStart);
+        }
+
         if (matchDiv) {
             const query = getActiveHighlightQueryForEditor(textarea);
             matchDiv.innerHTML = buildSelectionMatchHighlightHtml(textarea.value, query);
@@ -1358,9 +1389,6 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
         if (isMain) {
             updateLineNumbers();
             updateCodeStats();
-        } else if (isFuncEditor) {
-            updateFuncLineNumbers();
-            updateFuncCodeStats();
         }
         syncEditorDimensions(textarea, highlightDiv, matchDiv, gutter, allowScrollBeyond);
     };
@@ -1371,6 +1399,9 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
         const savedTop = editorBody.scrollTop;
         const savedLeft = editorBody.scrollLeft;
         mutateFn();
+        if (isMain && typeof casicFs !== 'undefined') {
+            casicFs.saveActiveEditorContent();
+        }
         update();
         editorBody.scrollTop = savedTop;
         editorBody.scrollLeft = savedLeft;
@@ -1384,8 +1415,8 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
         if (!suggestState.isCycling) {
             resetSuggestCycle();
         }
-        if (isFuncEditor) {
-            syncMainFunctions();
+        if (isMain && typeof casicFs !== 'undefined') {
+            casicFs.saveActiveEditorContent();
         }
         update();
         if (isMain && typeof syncPopupCode === 'function') {
@@ -1440,7 +1471,6 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
     });
 
     textarea.addEventListener('keydown', function(e) {
-        // Alt + アルファベット（Shift + Alt で大文字ギリシャ文字）を isComposing より前に最優先で判定
         const greekCh = getGreekCharFromKeyEvent(e);
         if (greekCh !== null) {
             e.preventDefault();
@@ -1467,7 +1497,7 @@ function setupEditor(id, isMain = false, isFuncEditor = false) {
         }
 
         if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'f' || e.key.toLowerCase() === 'h')) {
-            if (isMain || isFuncEditor) {
+            if (isMain) {
                 e.preventDefault();
                 openReplaceBar(id);
                 return;
@@ -1784,7 +1814,7 @@ function appendOutputAndErrors(output, errors, isReplace = false, currentLineDis
 
     appendCmdlineMessages(errors, mergedWarnings, echoCmd);
 
-    const nextLineLabel = (state.pc >= 0 && state.pc < getMainCodeLinesArray().length) ? (state.pc + 1) : '-';
+    const nextLineLabel = (state.pc >= 0 && state.pc < getMainCodeLinesArray(false).length) ? (state.pc + 1) : '-';
     const statsEl = document.getElementById('exec-stats');
     if (statsEl) {
         statsEl.innerText = 'Next: ' + nextLineLabel + ' | InPtr: ' + state.inputPtr + ' | Steps: ' + state.totalSteps;
@@ -1794,46 +1824,32 @@ function appendOutputAndErrors(output, errors, isReplace = false, currentLineDis
     syncPopupOutput();
 }
 
+// プロジェクトツリー内の全 .casic ファイルからユーザー定義関数を収集・検証
 function syncMainFunctions() {
+    if (typeof casicFs !== 'undefined') {
+        casicFs.saveActiveEditorContent();
+    }
     state.functions = {};
     let allErrors = [];
 
-    const funcEl = document.getElementById('func-code');
-    if (funcEl) {
-        const funcNormalized = String(funcEl.value).split('\r\n').join('\n');
-        const funcLines = funcNormalized.split('\n');
-        const funcCf = buildControlFlowStructure(funcLines, 1, true);
-
-        for (let i = 0; i < funcCf.errors.length; i++) {
-            allErrors.push('[関数タブ] ' + funcCf.errors[i]);
-        }
-
-        for (let idx = 0; idx < funcLines.length; idx++) {
-            const uncommented = cleanText(stripLineComment(funcLines[idx]));
-            if (uncommented === '') continue;
-
-            const info = funcCf.lineInfos[idx] || { kind: 'normal' };
-            const enclosing = funcCf.enclosingByLine[idx] || [];
-            const isInsideFunBlock = enclosing.some(function(b) { return b.type === 'fun'; });
-
-            if (info.kind === 'fun_single' || info.kind === 'fun_multi') {
-                continue;
-            }
-            if (info.kind === 'end' && info.block && info.block.type === 'fun') {
-                continue;
-            }
-            if (!isInsideFunBlock) {
-                allErrors.push('[関数タブ Line ' + (idx + 1) + '] 関数画面ではユーザー定義関数 (fun) の定義のみ可能です: ' + uncommented);
+    if (typeof casicFs !== 'undefined') {
+        const allCasicFiles = casicFs.getAllCasicFiles();
+        for (let i = 0; i < allCasicFiles.length; i++) {
+            const f = allCasicFiles[i];
+            const lines = stripZeroWidthChars(f.content).split('\r\n').join('\n').split('\n');
+            const cf = buildControlFlowStructure(lines, 1, true, f.namespacePrefix, f.path);
+            if (cf.errors.length > 0) {
+                allErrors = allErrors.concat(cf.errors);
             }
         }
-    }
-
-    const codeEl = document.getElementById('code');
-    if (codeEl) {
-        const normalized = String(codeEl.value).split('\r\n').join('\n');
-        const lines = normalized.split('\n');
-        const cf = buildControlFlowStructure(lines, 1, true);
-        allErrors = allErrors.concat(cf.errors);
+    } else {
+        const codeEl = document.getElementById('code');
+        if (codeEl) {
+            const normalized = String(codeEl.value).split('\r\n').join('\n');
+            const lines = normalized.split('\n');
+            const cf = buildControlFlowStructure(lines, 1, true, '', 'main.casic');
+            allErrors = allErrors.concat(cf.errors);
+        }
     }
 
     return allErrors;
@@ -1852,10 +1868,14 @@ async function runMainAsync() {
         state.isAborting = false;
         state.isStepMode = false;
         const funcErrs = syncMainFunctions();
+        if (funcErrs.length > 0) {
+            appendOutputAndErrors('', funcErrs, false, 'Err', []);
+            return;
+        }
         state.execStartTime = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-        const code = document.getElementById('code').value;
-        const res = await executeCasicCodeAsync(code, 1, false);
-        appendOutputAndErrors(res.output, funcErrs.concat(res.errors), false, 'All', res.warnings);
+        const entry = getEntryExecutionTarget(false);
+        const res = await executeCasicCodeAsync(entry.content, 1, false);
+        appendOutputAndErrors(res.output, res.errors, false, 'All', res.warnings);
         if (typeof casicCanvas !== 'undefined') casicCanvas.flush();
     } catch (e) {
         appendCmdlineMessages(['実行エラー: ' + e.message], []);
@@ -1880,7 +1900,7 @@ async function stepMainAsync() {
         state.asyncTempVars = {};
         state.hasAsyncTempVars = false;
         const funcErrs = syncMainFunctions();
-        const lines = getMainCodeLinesArray();
+        const lines = getMainCodeLinesArray(true);
         if (state.pc >= lines.length || state.pc < 0) {
             state.pc = 0;
             state.stepEvaluateBranch = false;
@@ -1889,6 +1909,7 @@ async function stepMainAsync() {
         state.warnings = [];
         state.isStepMode = true;
         const res = await runMainCodeSessionAsync({
+            preferActive: true,
             endLineIdx: lines.length - 1,
             maxSteps: 1
         });
@@ -1908,6 +1929,10 @@ async function runClickedLineAsync(lineIdx) {
         abortCurrentExecution();
         return;
     }
+    if (typeof casicFs !== 'undefined') {
+        const actNode = casicFs.getActiveFileNode();
+        if (actNode && actNode.assetKind !== 'casic') return;
+    }
     isExecutionRunning = true;
     setExecutionUIMode(true);
 
@@ -1917,15 +1942,16 @@ async function runClickedLineAsync(lineIdx) {
         state.asyncTempVars = {};
         state.hasAsyncTempVars = false;
         const funcErrs = syncMainFunctions();
-        const lines = getMainCodeLinesArray();
+        const activeTarget = getEntryExecutionTarget(true);
+        const lines = stripZeroWidthChars(activeTarget.content).split('\r\n').join('\n').split('\n');
         if (lineIdx < 0 || lineIdx >= lines.length) {
             return;
         }
         state.pc = lineIdx;
         state.warnings = [];
         const labelScan = buildLabelMap(lines, 1);
-        const cfStructure = buildControlFlowStructure(lines, 1, true);
-        const res = await executeLineWithControlFlowAsync(lineIdx, lines, 1, labelScan.labels, cfStructure, true);
+        const cfStructure = buildControlFlowStructure(lines, 1, false, activeTarget.namespace, activeTarget.path);
+        const res = await executeLineWithControlFlowAsync(lineIdx, lines, 1, labelScan.labels, cfStructure, true, activeTarget.namespace);
         const allErrors = funcErrs.concat(labelScan.errors, cfStructure.errors, res.errors);
 
         if (res.nextLineIdx < lines.length && res.nextLineIdx !== lineIdx + 1) {
@@ -2072,6 +2098,7 @@ function resetEngine() {
     state.arrays = {};
     state.dicts = {};
     state.functions = {};
+    state.currentNamespace = '';
     state.callStack = [];
     state.funcOutputBuffer = '';
     state.outputBuffer = '';
@@ -2146,13 +2173,7 @@ window.onload = function() {
         });
     }
 
-    const funcCodeEl = document.getElementById('func-code');
-    if (funcCodeEl) {
-        funcCodeEl.value = '';
-    }
-
     document.getElementById('code').value = '';
-
     document.getElementById('cmdline-input').value = 'cont';
 
     document.getElementById('sub-code1').value = [
@@ -2165,10 +2186,13 @@ window.onload = function() {
 
     document.getElementById('sub-code2').value = 'run 1:5';
 
-    setupEditor('code', true, false);
-    setupEditor('func-code', false, true);
+    setupEditor('code', true);
     for (let i = 1; i <= 2; i++) {
-        setupEditor('sub-code' + i, false, false);
+        setupEditor('sub-code' + i, false);
+    }
+
+    if (typeof casicFs !== 'undefined') {
+        casicFs.initDefaultProject('');
     }
     syncMainFunctions();
     renderMemoryUI();

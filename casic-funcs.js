@@ -1,5 +1,5 @@
 // ==========================================
-// 組み込み関数 (1章〜11章: g_hit, time, g_image hd 対応)
+// 組み込み関数 (1章〜11章: g_hit, time, var, g_image hd, 名前空間関数解決 対応)
 // ==========================================
 
 function formatCleanMathResult(val) {
@@ -473,7 +473,6 @@ function buildImageHitSpec(dictObj, imgName) {
     const cosR = Math.cos(rad);
     const sinR = Math.sin(rad);
 
-    // 4隅のローカル座標を CASIC 座標系へ順変換して AABB を計算
     const corners = [
         [-cx, -(h - cy)],
         [-cx + w, -(h - cy)],
@@ -547,7 +546,6 @@ function executeGHitFunction(argResults) {
     const spec1 = buildImageHitSpec(dict1, imgName1);
     if (!spec1) return 0;
 
-    // 第3引数が辞書なら画像同士の重なり判定 g_hit(d1{}, s1, d2{}, s2)
     if (isArgDictLike(argResults[2])) {
         const dict2 = resolveArgAsDict(argResults[2]);
         const imgName2 = toDisplayString(argResults[3].value);
@@ -570,7 +568,6 @@ function executeGHitFunction(argResults) {
         return 0;
     }
 
-    // それ以外は点座標判定 g_hit(d{}, s, x, y)
     const px = toCasicNum(argResults[2].value);
     const py = toCasicNum(argResults[3].value);
     if (px < spec1.minX - 1 || px > spec1.maxX + 1 || py < spec1.minY - 1 || py > spec1.maxY + 1) {
@@ -1244,7 +1241,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         return isAhkKeyMatchedInSet(keyInputState.releasedSinceLastTick, toDisplayString(args[0])) ? 1 : 0;
     }
 
-    // 11. その他の関数 (g_color, g_hit, fps, tps, time, load, prev, changed)
+    // 11. その他の関数 (g_color, g_hit, fps, tps, time, var, load, prev, changed)
     if (funcNameLower === 'g_color') {
         const x = (args.length >= 1 && cleanText(args[0]) !== '') ? toCasicNum(args[0]) : 0;
         const y = (args.length >= 2 && cleanText(args[1]) !== '') ? toCasicNum(args[1]) : 0;
@@ -1281,6 +1278,12 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         const elapsedSec = Math.max(0, (now - start) / 1000);
         return formatFloatStorage(Number(elapsedSec.toPrecision(15)));
     }
+    if (funcNameLower === 'var') {
+        if (args.length === 0) return "";
+        const rawName = cleanText(toDisplayString(args[0]));
+        if (!rawName || !isValidVarIdentifier(rawName)) return "";
+        return getVarByKey(toCasicKey(rawName));
+    }
     if (funcNameLower === 'load') {
         if (args.length === 0) return "";
         const keyStr = toDisplayString(args[0]);
@@ -1295,10 +1298,11 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         return areCasicValuesEqual(info.prevVal, info.curVal) ? 0 : 1;
     }
 
-    // ユーザー定義関数の呼び出し
-    if (Object.prototype.hasOwnProperty.call(state.functions, rawFuncNameLower)) {
+    // ユーザー定義関数の呼び出し（フォルダ名前空間・ドット連結パス解決）
+    const resolvedFn = resolveUserFunction(rawFuncNameLower);
+    if (resolvedFn) {
         if (typeof invokeUserDefinedFunction === 'function') {
-            return invokeUserDefinedFunction(state.functions[rawFuncNameLower], argResults);
+            return invokeUserDefinedFunction(resolvedFn, argResults);
         }
     }
 

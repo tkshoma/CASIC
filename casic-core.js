@@ -214,6 +214,14 @@ function isValidVarIdentifier(str) {
     return isValidIdentifier(str);
 }
 
+function validateDynamicVarName(rawVal) {
+    const name = cleanText(toDisplayString(rawVal));
+    if (!name || !isValidVarIdentifier(name)) {
+        throw new Error('var() に指定された変数名が不正です: "' + name + '"');
+    }
+    return toCasicKey(name);
+}
+
 function isCanonicalSafeIntString(s) {
     if (typeof s !== 'string') return false;
     const len = s.length;
@@ -582,6 +590,7 @@ const state = {
     arrays: {},
     dicts: {},
     functions: {},
+    currentNamespace: '',
     callStack: [],
     funcOutputBuffer: '',
     forStates: {},
@@ -664,10 +673,37 @@ const BUILTIN_FUNCTION_NAMES = new Set([
     'g_shape', 'g_image', 'g_text', 'g_color', 'g_hit',
     'a_sound',
     'key', 'key_up', 'key_down',
-    'fps', 'tps', 'time', 'load', 'prev', 'changed'
+    'fps', 'tps', 'time', 'load', 'prev', 'changed', 'var'
 ]);
 
 const ASSIGN_OPS = ['/.=', '+=', '-=', '&=', '*=', '/=', '%=', '='];
+
+// フォルダ名前空間を考慮したユーザー定義関数の解決
+// - ドット含む場合: ルートからの絶対フォルダパスとして検索 (例: enemy.ai.move)
+// - ドットなし: 現在のフォルダ階層 → ルート直下 の順に検索
+function resolveUserFunction(callNameKey, callerNamespace) {
+    const key = toCasicKey(callNameKey);
+    if (!key) return null;
+
+    if (key.indexOf('.') !== -1) {
+        return Object.prototype.hasOwnProperty.call(state.functions, key) ? state.functions[key] : null;
+    }
+
+    const ns = (callerNamespace !== undefined && callerNamespace !== null)
+        ? callerNamespace
+        : (state.callStack.length > 0 ? (state.callStack[state.callStack.length - 1].namespace || '') : (state.currentNamespace || ''));
+
+    if (ns !== '') {
+        const scopedKey = ns + '.' + key;
+        if (Object.prototype.hasOwnProperty.call(state.functions, scopedKey)) {
+            return state.functions[scopedKey];
+        }
+    }
+    if (Object.prototype.hasOwnProperty.call(state.functions, key)) {
+        return state.functions[key];
+    }
+    return null;
+}
 
 // ==========================================
 // 3. 変数・配列・辞書のスコープ管理と事前正規化キー高速アクセス

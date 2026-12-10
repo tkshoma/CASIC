@@ -1,30 +1,40 @@
 // ==========================================
-// CASIC 構造ブロック解析エンジン (casic-flow.js)
+// 制御構文・ブロック構造・関数定義パーサ (casic-flow.js)
 // ==========================================
 
-// ==========================================
-// 1. 関数定義・制御構造の分類
-// ==========================================
-
-function parseFunHeader(restAfterFun) {
-    const s = cleanText(restAfterFun);
-    if (s === '' || !isIdentStartChar(s[0])) {
-        return { error: 'fun命令の後に有効な関数名がありません' };
+function parseFunHeader(restStr) {
+    const s = cleanText(restStr);
+    if (!s) {
+        return { error: 'fun命令には関数名と引数括弧が必要です (例: fun f(x))' };
     }
 
-    let i = 1;
+    let i = 0;
+    if (!isVarStartChar(s[0])) {
+        return { error: 'fun命令の関数名が正しくありません: ' + s };
+    }
+    i++;
     while (i < s.length && isIdentPartChar(s[i])) i++;
     const funcName = s.slice(0, i);
-    const funcNameLower = funcName.toLowerCase();
+    const funcNameKey = toCasicKey(funcName);
 
-    if (BUILTIN_FUNCTION_NAMES.has(funcNameLower)) {
-        return { error: '組み込み関数 "' + funcName + '" と同じ名前の関数は定義できません' };
+    if (!isValidVarIdentifier(funcName)) {
+        return { error: '関数名 "' + funcName + '" は使用できません' };
+    }
+    if (BUILTIN_FUNCTION_NAMES.has(funcNameKey)) {
+        return { error: '組み込み関数と同じ名前のユーザー定義関数は定義できません: ' + funcName + '()' };
+    }
+    if (COMMAND_KEYWORDS.has(funcNameKey)) {
+        return { error: '予約された命令名と同じ関数名は定義できません: ' + funcName + '()' };
     }
 
     const afterName = cleanText(s.slice(i));
+    if (!afterName.startsWith('(')) {
+        return { error: 'fun命令の関数名の後に引数括弧 () が必要です: ' + s };
+    }
+
     const paren = extractParenHead(afterName);
     if (!paren) {
-        return { error: 'fun ' + funcName + ' の後に引数括弧 (...) がありません' };
+        return { error: 'fun命令の引数括弧 () が閉じられていません' };
     }
 
     const params = [];
@@ -33,16 +43,16 @@ function parseFunHeader(restAfterFun) {
         for (let pIdx = 0; pIdx < rawParams.length; pIdx++) {
             const pName = cleanText(rawParams[pIdx]);
             if (!isValidVarIdentifier(pName)) {
-                return { error: '関数 "' + funcName + '" の引数名 "' + pName + '" が正しくありません' };
+                return { error: 'fun命令の引数名 "' + pName + '" は変数名として使用できません' };
             }
-            params.push(pName.toLowerCase());
+            params.push(toCasicKey(pName));
         }
     }
 
     return {
         error: null,
         funcName: funcName,
-        funcNameLower: funcNameLower,
+        funcNameLower: funcNameKey,
         params: params,
         inlineCode: paren.after
     };
@@ -52,341 +62,343 @@ function classifyControlLine(rawLine) {
     const uncommented = cleanText(stripLineComment(rawLine));
     if (uncommented === '') return { kind: 'normal' };
 
-    const i = readCommandWordLength(uncommented);
-    if (i === 0) return { kind: 'normal' };
+    const cmdLen = readCommandWordLength(uncommented);
+    if (cmdLen === 0) return { kind: 'normal' };
 
-    const kw = uncommented.slice(0, i).toLowerCase();
-    const rawAfterKw = uncommented.slice(i);
-    const rest = cleanText(rawAfterKw);
+    const rawKw = uncommented.slice(0, cmdLen).toLowerCase();
+    const restRaw = uncommented.slice(cmdLen);
+    const rest = cleanText(restRaw);
 
     if (matchAssignmentOp(rest) !== null || rest.startsWith('[') || rest.startsWith('{')) {
         return { kind: 'normal' };
     }
 
-    if (kw === 'fun' && (rawAfterKw === '' || isSpaceChar(rawAfterKw[0]))) {
-        const parsedFun = parseFunHeader(rest);
-        if (parsedFun.error) {
-            return { kind: 'error', keyword: 'fun', message: parsedFun.error };
-        }
-        const isSingle = (parsedFun.inlineCode !== '');
-        return {
-            kind: isSingle ? 'fun_single' : 'fun_multi',
-            keyword: 'fun',
-            funcName: parsedFun.funcName,
-            funcNameLower: parsedFun.funcNameLower,
-            params: parsedFun.params,
-            inlineCode: parsedFun.inlineCode
-        };
+    if (rawKw === 'end' && rest === '') {
+        return { kind: 'end', keyword: 'end' };
     }
 
-    if (kw === 'if' || kw === 'for' || kw === 'while' || kw === 'after') {
-        const paren = extractParenHead(rest);
-        if (!paren) {
-            return { kind: 'error', keyword: kw, message: kw + '命令の後に正しい (条件/引数) がありません' };
+    if (rawKw === 'fun' && (restRaw === '' || isSpaceChar(restRaw[0]))) {
+        const parsed = parseFunHeader(rest);
+        if (parsed.error) {
+            return { kind: 'fun_error', keyword: 'fun', error: parsed.error };
         }
-        const isSingleLine = (paren.after !== '');
-        return {
-            kind: isSingleLine ? (kw + '_single') : (kw + '_multi'),
-            keyword: kw,
-            condExpr: paren.inside,
-            inlineCode: paren.after
-        };
-    }
-
-    if (kw === 'elseif') {
-        const paren = extractParenHead(rest);
-        if (!paren) {
-            return { kind: 'error', keyword: 'elseif', message: 'elseif命令の後に正しい (条件) がありません' };
-        }
-        return {
-            kind: 'elseif',
-            keyword: 'elseif',
-            condExpr: paren.inside,
-            inlineCode: paren.after
-        };
-    }
-
-    if (kw === 'else') {
-        if (rest.startsWith('(')) {
-            const paren = extractParenHead(rest);
-            if (!paren) {
-                return { kind: 'error', keyword: 'else', message: 'else(b)命令の条件括弧が正しくありません' };
-            }
-            const isSingleLine = (paren.after !== '');
+        if (parsed.inlineCode !== '') {
             return {
-                kind: isSingleLine ? 'else_cond_single' : 'else_cond_multi',
-                keyword: 'else',
-                condExpr: paren.inside,
-                inlineCode: paren.after
+                kind: 'fun_single',
+                keyword: 'fun',
+                funcName: parsed.funcName,
+                funcNameLower: parsed.funcNameLower,
+                params: parsed.params,
+                inlineCode: parsed.inlineCode
             };
         }
-        if (rawAfterKw !== '' && !isSpaceChar(rawAfterKw[0]) && rawAfterKw[0] !== ':' && rawAfterKw[0] !== '"' && rawAfterKw[0] !== "'" && rawAfterKw[0] !== '/') {
-            return { kind: 'normal' };
-        }
         return {
-            kind: 'else',
-            keyword: 'else',
-            inlineCode: rest
+            kind: 'fun_multi',
+            keyword: 'fun',
+            funcName: parsed.funcName,
+            funcNameLower: parsed.funcNameLower,
+            params: parsed.params,
+            inlineCode: ''
         };
     }
 
-    if (kw === 'end') {
-        if (rest === '') {
-            return { kind: 'end', keyword: 'end' };
+    if (rawKw === 'if' && (restRaw === '' || isSpaceChar(restRaw[0]) || restRaw[0] === '(')) {
+        const paren = extractParenHead(rest);
+        if (paren && paren.after === '') {
+            return { kind: 'if_multi', keyword: 'if', condExpr: paren.inside, inlineCode: '' };
         }
+        return { kind: 'normal' };
+    }
+
+    if (rawKw === 'elseif' && (restRaw === '' || isSpaceChar(restRaw[0]) || restRaw[0] === '(')) {
+        const paren = extractParenHead(rest);
+        if (paren) {
+            return { kind: 'elseif', keyword: 'elseif', condExpr: paren.inside, inlineCode: paren.after };
+        }
+        return { kind: 'normal' };
+    }
+
+    if (rawKw === 'else' && (restRaw === '' || isSpaceChar(restRaw[0]) || restRaw[0] === '(')) {
+        if (rest.startsWith('(')) {
+            const paren = extractParenHead(rest);
+            if (paren) {
+                if (paren.after === '') {
+                    return { kind: 'else_cond_multi', keyword: 'else', condExpr: paren.inside, inlineCode: '' };
+                }
+                return { kind: 'normal' };
+            }
+        }
+        return { kind: 'else', keyword: 'else', condExpr: null, inlineCode: rest };
+    }
+
+    if (rawKw === 'for' && (restRaw === '' || isSpaceChar(restRaw[0]) || restRaw[0] === '(')) {
+        const paren = extractParenHead(rest);
+        if (paren && paren.after === '') {
+            return { kind: 'for_multi', keyword: 'for', condExpr: paren.inside, inlineCode: '' };
+        }
+        return { kind: 'normal' };
+    }
+
+    if (rawKw === 'while' && (restRaw === '' || isSpaceChar(restRaw[0]) || restRaw[0] === '(')) {
+        const paren = extractParenHead(rest);
+        if (paren && paren.after === '') {
+            return { kind: 'while_multi', keyword: 'while', condExpr: paren.inside, inlineCode: '' };
+        }
+        return { kind: 'normal' };
+    }
+
+    if (rawKw === 'after' && (restRaw === '' || isSpaceChar(restRaw[0]) || restRaw[0] === '(')) {
+        const paren = extractParenHead(rest);
+        if (paren && paren.after === '') {
+            return { kind: 'after_multi', keyword: 'after', condExpr: paren.inside, inlineCode: '' };
+        }
+        return { kind: 'normal' };
     }
 
     return { kind: 'normal' };
 }
 
-// ==========================================
-// 2. ブロック構造解析 (buildControlFlowStructure)
-// ==========================================
+function buildLabelMap(lines, startLineOffset) {
+    return { labels: {}, errors: [] };
+}
 
-function buildControlFlowStructure(lines, startLineOffset = 1, registerFunctions = true) {
-    const lineInfos = [];
-    const stack = [];
+function buildControlFlowStructure(lines, startLineOffset = 1, registerFunctions = false, namespacePrefix = '', sourceFilePath = '') {
+    const lineInfos = new Array(lines.length);
+    const enclosingByLine = new Array(lines.length);
     const errors = [];
-    const enclosingBlockStackByLine = [];
-    const multiFunBlocks = [];
+    const stack = [];
+    const ns = namespacePrefix ? toCasicKey(namespacePrefix) : '';
+    const fileLabel = sourceFilePath ? ('[' + sourceFilePath + ' Line ') : '[Line ';
 
     for (let idx = 0; idx < lines.length; idx++) {
         const lineNum = startLineOffset + idx;
         const info = classifyControlLine(lines[idx]);
-        info.lineIdx = idx;
-        lineInfos.push(info);
+        enclosingByLine[idx] = stack.slice();
 
-        enclosingBlockStackByLine[idx] = stack.slice();
-
-        if (info.kind === 'error') {
-            errors.push('[Line ' + lineNum + '] ' + info.message);
+        if (info.kind === 'fun_error') {
+            errors.push(fileLabel + lineNum + '] ' + info.error);
+            lineInfos[idx] = { kind: 'normal' };
             continue;
         }
 
         if (info.kind === 'fun_single') {
+            const fullKey = ns ? (ns + '.' + info.funcNameLower) : info.funcNameLower;
             if (registerFunctions) {
-                state.functions[info.funcNameLower] = {
-                    name: info.funcName,
-                    nameLower: info.funcNameLower,
-                    params: info.params,
-                    isSingleLine: true,
-                    inlineCode: info.inlineCode,
-                    bodyLines: [],
-                    startLineOffset: lineNum
-                };
+                if (Object.prototype.hasOwnProperty.call(state.functions, fullKey)) {
+                    const prev = state.functions[fullKey];
+                    const prevLoc = prev.sourceFilePath ? (' (' + prev.sourceFilePath + ')') : '';
+                    errors.push(fileLabel + lineNum + '] 同一フォルダ内で関数名 "' + info.funcName + '" が重複しています' + prevLoc);
+                } else {
+                    state.functions[fullKey] = {
+                        name: info.funcName,
+                        nameLower: info.funcNameLower,
+                        fullKey: fullKey,
+                        namespace: ns,
+                        sourceFilePath: sourceFilePath || '',
+                        params: info.params,
+                        isSingleLine: true,
+                        inlineCode: info.inlineCode,
+                        bodyLines: [],
+                        startLineOffset: lineNum
+                    };
+                }
             }
-        } else if (info.kind === 'fun_multi') {
-            const block = {
+            lineInfos[idx] = Object.assign({}, info, { fullFuncKey: fullKey, namespacePrefix: ns });
+            continue;
+        }
+
+        if (info.kind === 'fun_multi') {
+            const fullKey = ns ? (ns + '.' + info.funcNameLower) : info.funcNameLower;
+            const blk = {
                 type: 'fun',
+                startLine: idx,
+                endLine: lines.length - 1,
                 funcName: info.funcName,
                 funcNameLower: info.funcNameLower,
-                params: info.params,
-                startLine: idx,
-                endLine: lines.length
+                fullKey: fullKey,
+                namespace: ns,
+                params: info.params
             };
-            info.block = block;
-            stack.push(block);
-            multiFunBlocks.push(block);
-        } else if (info.kind === 'if_multi') {
-            const block = {
+            stack.push(blk);
+            lineInfos[idx] = Object.assign({}, info, { block: blk, fullFuncKey: fullKey, namespacePrefix: ns });
+            continue;
+        }
+
+        if (info.kind === 'if_multi') {
+            const blk = {
                 type: 'if',
                 startLine: idx,
-                branches: [{ lineIdx: idx, kind: 'if', condExpr: info.condExpr, inlineCode: '' }],
+                endLine: lines.length - 1,
                 hasElse: false,
-                endLine: lines.length
-            };
-            info.block = block;
-            info.branchIndex = 0;
-            stack.push(block);
-        } else if (info.kind === 'else_cond_multi') {
-            const block = {
-                type: 'else_cond',
-                startLine: idx,
-                condExpr: info.condExpr,
-                endLine: lines.length
-            };
-            info.block = block;
-            stack.push(block);
-        } else if (info.kind === 'for_multi') {
-            const block = {
-                type: 'for',
-                startLine: idx,
-                condExpr: info.condExpr,
-                endLine: lines.length
-            };
-            info.block = block;
-            stack.push(block);
-        } else if (info.kind === 'while_multi') {
-            const block = {
-                type: 'while',
-                startLine: idx,
-                condExpr: info.condExpr,
-                endLine: lines.length
-            };
-            info.block = block;
-            stack.push(block);
-        } else if (info.kind === 'after_multi') {
-            const block = {
-                type: 'after',
-                startLine: idx,
-                condExpr: info.condExpr,
-                endLine: lines.length
-            };
-            info.block = block;
-            stack.push(block);
-        } else if (info.kind === 'elseif') {
-            const top = stack.length > 0 ? stack[stack.length - 1] : null;
-            if (!top || top.type !== 'if') {
-                errors.push('[Line ' + lineNum + '] 対応する複数行ifがない場所でelseifが使用されています');
-            } else if (top.hasElse) {
-                errors.push('[Line ' + lineNum + '] elseの後にelseifを記述することはできません');
-            } else {
-                info.block = top;
-                info.branchIndex = top.branches.length;
-                top.branches.push({
+                branches: [{
+                    kind: 'if',
                     lineIdx: idx,
+                    condExpr: info.condExpr,
+                    inlineCode: ''
+                }]
+            };
+            stack.push(blk);
+            lineInfos[idx] = Object.assign({}, info, { block: blk });
+            continue;
+        }
+
+        if (info.kind === 'elseif') {
+            const top = stack.length > 0 ? stack[stack.length - 1] : null;
+            if (!top || top.type !== 'if' || top.hasElse) {
+                errors.push(fileLabel + lineNum + '] 対応する if ブロックのない elseif です');
+                lineInfos[idx] = { kind: 'normal' };
+            } else {
+                const branchIdx = top.branches.length;
+                top.branches.push({
                     kind: 'elseif',
+                    lineIdx: idx,
                     condExpr: info.condExpr,
                     inlineCode: info.inlineCode
                 });
+                lineInfos[idx] = Object.assign({}, info, { block: top, branchIndex: branchIdx });
             }
-        } else if (info.kind === 'else') {
+            continue;
+        }
+
+        if (info.kind === 'else') {
             const top = stack.length > 0 ? stack[stack.length - 1] : null;
-            if (!top || top.type !== 'if') {
-                errors.push('[Line ' + lineNum + '] 対応する複数行ifがない場所でelseが使用されています');
-            } else if (top.hasElse) {
-                errors.push('[Line ' + lineNum + '] 1つのif文にelseは1つしか記述できません');
+            if (!top || top.type !== 'if' || top.hasElse) {
+                errors.push(fileLabel + lineNum + '] 対応する if ブロックのない else です');
+                lineInfos[idx] = { kind: 'normal' };
             } else {
                 top.hasElse = true;
-                info.block = top;
-                info.branchIndex = top.branches.length;
+                const branchIdx = top.branches.length;
                 top.branches.push({
-                    lineIdx: idx,
                     kind: 'else',
+                    lineIdx: idx,
                     condExpr: null,
                     inlineCode: info.inlineCode
                 });
+                lineInfos[idx] = Object.assign({}, info, { block: top, branchIndex: branchIdx });
             }
-        } else if (info.kind === 'end') {
+            continue;
+        }
+
+        if (info.kind === 'else_cond_multi' || info.kind === 'for_multi' || info.kind === 'while_multi' || info.kind === 'after_multi') {
+            const bType = info.kind === 'else_cond_multi' ? 'else_cond' : info.keyword;
+            const blk = {
+                type: bType,
+                startLine: idx,
+                endLine: lines.length - 1
+            };
+            stack.push(blk);
+            lineInfos[idx] = Object.assign({}, info, { block: blk });
+            continue;
+        }
+
+        if (info.kind === 'end') {
             const top = stack.length > 0 ? stack.pop() : null;
             if (!top) {
-                errors.push('[Line ' + lineNum + '] 対応するif, else(b), for, while, after, funがない余分なendがあります');
+                errors.push(fileLabel + lineNum + '] 対応する開始ブロックのない end です');
+                lineInfos[idx] = { kind: 'end', block: null };
             } else {
                 top.endLine = idx;
-                info.block = top;
+                if (top.type === 'fun' && registerFunctions) {
+                    if (Object.prototype.hasOwnProperty.call(state.functions, top.fullKey)) {
+                        const prev = state.functions[top.fullKey];
+                        const prevLoc = prev.sourceFilePath ? (' (' + prev.sourceFilePath + ')') : '';
+                        errors.push(fileLabel + (startLineOffset + top.startLine) + '] 同一フォルダ内で関数名 "' + top.funcName + '" が重複しています' + prevLoc);
+                    } else {
+                        state.functions[top.fullKey] = {
+                            name: top.funcName,
+                            nameLower: top.funcNameLower,
+                            fullKey: top.fullKey,
+                            namespace: top.namespace,
+                            sourceFilePath: sourceFilePath || '',
+                            params: top.params,
+                            isSingleLine: false,
+                            inlineCode: '',
+                            bodyLines: lines.slice(top.startLine + 1, idx),
+                            startLineOffset: startLineOffset + top.startLine + 1
+                        };
+                    }
+                }
+                lineInfos[idx] = { kind: 'end', block: top };
             }
+            continue;
         }
+
+        lineInfos[idx] = { kind: 'normal' };
     }
 
-    if (registerFunctions) {
-        for (let i = 0; i < multiFunBlocks.length; i++) {
-            const fb = multiFunBlocks[i];
-            const bodyLines = lines.slice(fb.startLine + 1, fb.endLine);
-            state.functions[fb.funcNameLower] = {
-                name: fb.funcName,
-                nameLower: fb.funcNameLower,
-                params: fb.params,
-                isSingleLine: false,
-                inlineCode: '',
-                bodyLines: bodyLines,
-                startLineOffset: startLineOffset + fb.startLine + 1
-            };
-        }
+    while (stack.length > 0) {
+        const unclosed = stack.pop();
+        errors.push(fileLabel + (startLineOffset + unclosed.startLine) + '] ' + unclosed.type + ' に対応する end がありません');
     }
 
     return {
         lineInfos: lineInfos,
-        enclosingByLine: enclosingBlockStackByLine,
+        enclosingByLine: enclosingByLine,
         errors: errors
     };
 }
 
-function parseForSpecAndEvaluateCount(condExpr, lineNum) {
-    const parts = splitTopLevelComma(condExpr);
+function parseForSpecAndEvaluateCount(insideStr, lineNum) {
+    const parts = splitTopLevelComma(insideStr);
+    if (parts.length === 0 || (parts.length === 1 && parts[0] === '')) {
+        throw new Error('[Line ' + lineNum + '] for命令の繰り返し回数が指定されていません');
+    }
+    if (parts.length > 2) {
+        throw new Error('[Line ' + lineNum + '] for命令の引数が多すぎます');
+    }
     let varName = null;
     let countExpr = '';
-
-    if (parts.length === 1 && parts[0] !== '') {
+    if (parts.length === 1) {
         countExpr = parts[0];
-    } else if (parts.length === 2) {
+    } else {
         varName = parts[0];
         if (!isValidVarIdentifier(varName)) {
-            throw new Error('forの第1引数 "' + varName + '" は有効な変数名ではありません');
+            throw new Error('[Line ' + lineNum + '] for命令のループ変数名 "' + varName + '" は変数名として使用できません');
         }
         countExpr = parts[1];
-    } else {
-        throw new Error('forの引数は for(n) または for(v, n) の形式で指定してください');
     }
-
-    const rawVal = evaluateExpression(countExpr);
-    const parsed = parseCasicNumber(rawVal);
-
-    let count = 0;
-    if (parsed.kind === 'float' || (Number.isFinite(parsed.num) && Math.floor(parsed.num) !== parsed.num)) {
-        count = Math.round(parsed.num);
-        state.warnings.push('[Line ' + lineNum + '] [警告] forの繰り返し回数に小数(' + toDisplayString(rawVal) + ')が指定されたため、四捨五入して ' + count + ' 回として実行します');
-    } else if (parsed.kind === 'bigint') {
-        count = Number(parsed.big);
-    } else {
-        count = Math.round(parsed.num);
-    }
-
+    const countVal = evaluateExpression(countExpr);
+    const count = typeof countVal === 'number' ? Math.round(countVal) : Math.round(toCasicNum(countVal));
     return { varName: varName, count: count };
 }
 
-function parseAfterSpecAndEvaluate(condExpr) {
-    const parts = splitTopLevelComma(condExpr);
-    if (parts.length === 0 || cleanText(parts[0]) === '') {
-        throw new Error('after命令にはtick回数nを指定してください: after(n, [s])');
-    }
-    const rawCount = evaluateExpression(parts[0]);
-    const parsed = parseCasicNumber(rawCount);
-    const ticks = Math.max(1, Math.round(parsed.num));
-    let taskName = '';
-    if (parts.length >= 2 && cleanText(parts[1]) !== '') {
-        taskName = toDisplayString(evaluateExpression(parts[1]));
-    }
-    return { ticks: ticks, name: taskName };
+function parseAfterSpecAndEvaluate(insideStr) {
+    const parts = splitTopLevelComma(insideStr);
+    const tickExpr = parts.length >= 1 && parts[0] !== '' ? parts[0] : '1';
+    const nameExpr = parts.length >= 2 && parts[1] !== '' ? parts[1] : '""';
+    const ticks = Math.max(1, Math.round(toCasicNum(evaluateExpression(tickExpr))));
+    const name = toDisplayString(evaluateExpression(nameExpr));
+    return { ticks: ticks, name: name };
 }
 
 function resolveBreakTargetLine(lineIdx, count, cfStructure, totalLines) {
-    const enclosing = cfStructure.enclosingByLine[lineIdx] || [];
-    const breakable = enclosing.filter(function(b) {
+    const enclosing = (cfStructure && cfStructure.enclosingByLine[lineIdx]) ? cfStructure.enclosingByLine[lineIdx] : [];
+    const breakables = enclosing.filter(function(b) {
         return b.type === 'if' || b.type === 'else_cond' || b.type === 'for' || b.type === 'while';
     });
-    if (breakable.length === 0) {
-        return totalLines;
+    if (breakables.length === 0) return totalLines;
+
+    const targetIdx = Math.max(0, breakables.length - Math.max(1, count));
+    for (let i = breakables.length - 1; i >= targetIdx; i--) {
+        if (breakables[i].type === 'for') {
+            delete state.forStates[breakables[i].startLine];
+        }
     }
-    const targetIdx = Math.max(0, breakable.length - count);
-    const targetBlock = breakable[targetIdx];
-    return targetBlock.endLine + 1;
+    return breakables[targetIdx].endLine + 1;
 }
 
 function resolveContinueTargetLine(lineIdx, count, cfStructure, totalLines) {
-    const enclosing = cfStructure.enclosingByLine[lineIdx] || [];
-    const loops = [];
-    for (let i = 0; i < enclosing.length; i++) {
-        if (enclosing[i].type === 'for' || enclosing[i].type === 'while') {
-            loops.push(enclosing[i]);
-        }
-    }
-    if (loops.length === 0) {
-        return totalLines;
-    }
-    const targetIdx = Math.max(0, loops.length - count);
+    const enclosing = (cfStructure && cfStructure.enclosingByLine[lineIdx]) ? cfStructure.enclosingByLine[lineIdx] : [];
+    const loops = enclosing.filter(function(b) {
+        return b.type === 'for' || b.type === 'while';
+    });
+    if (loops.length === 0) return totalLines;
+
+    const targetIdx = Math.max(0, loops.length - Math.max(1, count));
     for (let i = loops.length - 1; i > targetIdx; i--) {
         if (loops[i].type === 'for') {
             delete state.forStates[loops[i].startLine];
         }
     }
-    const targetLoop = loops[targetIdx];
-    return targetLoop.endLine;
-}
-
-// ==========================================
-// 3. ラベル解析 (互換用スタブ)
-// ==========================================
-
-function buildLabelMap() {
-    return { labels: {}, errors: [] };
+    return loops[targetIdx].endLine;
 }

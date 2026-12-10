@@ -4,10 +4,14 @@
     --editor-font-size: 18px;
 }
 
+* {
+    box-sizing: border-box;
+}
+
 body {
     font-family: sans-serif;
     margin: 0;
-    padding: 10px 14px 14px 14px;
+    padding: 0;
     background-color: #1e1e1e;
     color: #d4d4d4;
     height: 100vh;
@@ -19,54 +23,87 @@ body {
     display: none !important;
 }
 
-/* アプリ全体の縦枠（上部タブバー ＋ 下部タブ中身） */
+/* アプリ全体の縦枠（上部タブバー ＋ 下部コンテンツ） */
 .app-shell {
     display: flex;
     flex-direction: column;
-    width: 100%;
-    height: 100%;
-    gap: 10px;
+    width: 100vw;
+    height: 100vh;
     min-height: 0;
+    overflow: hidden;
 }
 
-/* 上部：仮想タブバー */
+/* ==========================================
+   上部ヘッダーバー（新しい配置・スタイルを維持）
+   ========================================== */
 .virtual-tab-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    height: 40px;
+    padding: 0 10px;
     background-color: #252526;
-    border: 1px solid #3c3c3c;
-    border-radius: 6px;
-    padding: 4px 6px;
+    border-bottom: 1px solid #3c3c3c;
     flex-shrink: 0;
+    gap: 8px;
 }
 
 .tab-buttons-group {
     display: flex;
-    gap: 6px;
+    align-items: center;
+    gap: 4px;
+    height: 100%;
+}
+
+button.sidebar-toggle-btn {
+    width: auto;
+    height: 30px;
+    min-width: 34px;
+    padding: 0 8px;
+    background-color: #333333;
+    color: #e0e0e0;
+    border: 1px solid #4a4a4a;
+    border-radius: 4px;
+    font-size: 16px;
+    font-weight: normal;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-right: 4px;
+}
+button.sidebar-toggle-btn:hover {
+    background-color: #444444;
+    border-color: #007acc;
+}
+button.sidebar-toggle-btn.active {
+    background-color: #094771;
+    border-color: #007acc;
+    color: #ffffff;
 }
 
 button.vtab-btn {
     width: auto;
-    height: 34px;
-    padding: 0 22px;
-    font-size: 14px;
+    height: 100%;
+    padding: 0 16px;
+    background: transparent;
+    color: #aaaaaa;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    font-size: 13px;
     font-weight: bold;
-    background-color: #2d2d2d;
-    color: #aaa;
-    border: 1px solid transparent;
-    border-radius: 4px;
     cursor: pointer;
-    transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+    transition: background-color 0.15s, color 0.15s;
 }
 button.vtab-btn:hover {
-    background-color: #383839;
-    color: #e0e0e0;
+    color: #ffffff;
+    background-color: rgba(255, 255, 255, 0.05);
 }
 button.vtab-btn.active {
-    background-color: #094771;
     color: #ffffff;
-    border-color: #00a8ff;
+    border-bottom-color: #007acc;
+    background-color: #1e1e1e;
 }
 
 .tab-views-container {
@@ -74,24 +111,240 @@ button.vtab-btn.active {
     min-height: 0;
     width: 100%;
     position: relative;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
 }
 
 .tab-pane {
     width: 100%;
     height: 100%;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
     box-sizing: border-box;
+    overflow: hidden;
 }
 
-/* ① コード画面タブのワークスペース */
+/* ==========================================
+   IDEシェル・開閉式ファイルツリーサイドバー
+   ========================================== */
+.ide-shell {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: row;
+    overflow: hidden;
+}
+
+.file-sidebar {
+    width: 245px;
+    min-width: 210px;
+    max-width: 340px;
+    background-color: #252526;
+    border-right: 1px solid #3c3c3c;
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    overflow: hidden;
+    user-select: none;
+}
+
+.file-sidebar.collapsed {
+    display: none;
+}
+
+.sidebar-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 8px;
+    background-color: #2d2d2d;
+    border-bottom: 1px solid #3c3c3c;
+    flex-shrink: 0;
+}
+
+.sidebar-title {
+    font-size: 11px;
+    font-weight: bold;
+    letter-spacing: 0.08em;
+    color: #bbbbbb;
+}
+
+.sidebar-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+button.sidebar-icon-btn {
+    width: auto;
+    height: auto;
+    padding: 2px 6px;
+    font-size: 12px;
+    font-weight: normal;
+    background-color: #3c3c3c;
+    color: #e0e0e0;
+    border: 1px solid #555;
+    border-radius: 3px;
+    cursor: pointer;
+}
+button.sidebar-icon-btn:hover {
+    background-color: #007acc;
+    border-color: #007acc;
+    color: #ffffff;
+}
+
+.sidebar-hint {
+    font-size: 11px;
+    color: #9cdcfe;
+    padding: 4px 8px;
+    background-color: #1f2428;
+    border-bottom: 1px solid #333;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 0;
+}
+
+.file-tree {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 4px 0;
+}
+
+.file-tree.drag-over-root {
+    background-color: rgba(0, 122, 204, 0.16);
+    outline: 1px dashed #007acc;
+    outline-offset: -2px;
+}
+
+.tree-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 26px;
+    padding-right: 6px;
+    cursor: pointer;
+    font-size: 13px;
+    color: #cccccc;
+    gap: 4px;
+}
+.tree-row:hover {
+    background-color: #2a2d2e;
+    color: #ffffff;
+}
+.tree-row.selected {
+    background-color: #094771;
+    color: #ffffff;
+}
+.tree-row.active-file {
+    background-color: #37373d;
+    color: #ffffff;
+    font-weight: bold;
+}
+.tree-row.selected.active-file {
+    background-color: #094771;
+}
+.tree-row.drag-over {
+    background-color: rgba(0, 122, 204, 0.35);
+    outline: 1px solid #00a8ff;
+}
+
+.tree-row-main {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+}
+
+.tree-caret {
+    width: 14px;
+    text-align: center;
+    font-size: 10px;
+    color: #999;
+    flex-shrink: 0;
+}
+
+.tree-icon {
+    font-size: 13px;
+    flex-shrink: 0;
+}
+
+.tree-name {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-family: var(--vscode-font);
+    font-size: 12.5px;
+}
+
+.tree-row-actions {
+    display: none;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+}
+.tree-row:hover .tree-row-actions,
+.tree-row.selected .tree-row-actions {
+    display: flex;
+}
+
+button.tree-mini-btn {
+    width: auto;
+    height: 20px;
+    padding: 0 4px;
+    background: #3c3c3c;
+    color: #ddd;
+    border: 1px solid #555;
+    border-radius: 3px;
+    font-size: 11px;
+    font-weight: normal;
+    cursor: pointer;
+}
+button.tree-mini-btn:hover {
+    background: #007acc;
+    border-color: #007acc;
+    color: #fff;
+}
+button.tree-mini-btn.del:hover {
+    background: #b33939;
+    border-color: #b33939;
+}
+
+.sidebar-footer {
+    font-size: 10.5px;
+    color: #888;
+    padding: 5px 8px;
+    border-top: 1px solid #333;
+    background-color: #202021;
+    text-align: center;
+    flex-shrink: 0;
+}
+
+/* ==========================================
+   ① メインワークスペース（1つ前のstyle.cssベース）
+   ========================================== */
 .workspace {
+    flex: 1;
     display: flex;
     width: 100%;
     height: 100%;
     gap: 14px;
+    padding: 10px 14px 14px 14px;
+    min-width: 0;
     min-height: 0;
+    box-sizing: border-box;
+    overflow: hidden;
 }
 
-/* 1. 左カラム：Code ＋ 下部サジェストバー */
+/* 1. 左カラム：ファイルタブ ＋ Code ＋ 下部サジェストバー */
 .code-column {
     flex: 1.3;
     display: flex;
@@ -112,6 +365,162 @@ button.vtab-btn.active {
     background-color: #1e1e1e;
     padding: 12px 16px;
     box-sizing: border-box;
+}
+
+/* エディタ上部のファイルタブバー */
+.editor-file-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    margin-bottom: 5px;
+    padding-bottom: 3px;
+    border-bottom: 1px solid #3c3c3c;
+    flex-shrink: 0;
+    min-height: 28px;
+}
+.editor-file-tabs::-webkit-scrollbar {
+    height: 5px;
+}
+.editor-file-tabs::-webkit-scrollbar-track {
+    background: transparent;
+}
+.editor-file-tabs::-webkit-scrollbar-thumb {
+    background-color: #4a4a4a;
+    border-radius: 3px;
+}
+
+.file-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    background-color: #2d2d2d;
+    color: #aaaaaa;
+    border: 1px solid #3c3c3c;
+    border-radius: 4px 4px 0 0;
+    font-family: var(--vscode-font);
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+.file-tab:hover {
+    background-color: #383839;
+    color: #ffffff;
+}
+.file-tab.active {
+    background-color: #094771;
+    color: #ffffff;
+    border-color: #00a8ff;
+    font-weight: bold;
+}
+
+button.file-tab-close {
+    width: auto;
+    height: auto;
+    background: transparent;
+    border: none;
+    color: #aaa;
+    font-size: 13px;
+    font-weight: normal;
+    line-height: 1;
+    padding: 0 2px;
+    cursor: pointer;
+    border-radius: 2px;
+}
+button.file-tab-close:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+}
+
+/* アセットプレビューパネル */
+.asset-preview-panel {
+    flex: 1;
+    min-height: 0;
+    background-color: #1e1e1e;
+    border: 1px solid #444;
+    border-radius: 4px;
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    overflow: auto;
+}
+.asset-preview-path-box {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background-color: #252526;
+    border: 1px solid #444;
+    border-radius: 6px;
+    padding: 8px 14px;
+    max-width: 100%;
+    flex-wrap: wrap;
+    justify-content: center;
+}
+.asset-preview-path-text {
+    font-family: var(--vscode-font);
+    font-size: 14px;
+    color: #ce9178;
+    word-break: break-all;
+}
+button.asset-preview-copy-btn {
+    width: auto;
+    height: auto;
+    padding: 5px 12px;
+    background-color: #0f8f62;
+    color: #ffffff;
+    border: none;
+    border-radius: 4px;
+    font-size: 12.5px;
+    font-weight: bold;
+    cursor: pointer;
+}
+button.asset-preview-copy-btn:hover {
+    background-color: #0b6b49;
+}
+.asset-preview-img-frame {
+    max-width: 100%;
+    max-height: 62%;
+    padding: 12px;
+    border: 1px solid #444;
+    border-radius: 6px;
+    background-image:
+        linear-gradient(45deg, #2b2b2b 25%, transparent 25%),
+        linear-gradient(-45deg, #2b2b2b 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #2b2b2b 75%),
+        linear-gradient(-45deg, transparent 75%, #2b2b2b 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0px;
+    background-color: #1a1a1a;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.asset-preview-img {
+    max-width: 100%;
+    max-height: 360px;
+    object-fit: contain;
+    image-rendering: pixelated;
+}
+.asset-preview-meta {
+    font-size: 12px;
+    color: #999;
+    font-family: var(--vscode-font);
+}
+.asset-preview-font-sample {
+    padding: 18px 24px;
+    background: #252526;
+    border: 1px solid #444;
+    border-radius: 6px;
+    font-size: 28px;
+    color: #ffffff;
+    text-align: center;
+    line-height: 1.5;
 }
 
 /* 2. 中央カラム：コマンドライン / 実行1・2 / 入力・出力 / ボタン群 */
@@ -140,28 +549,47 @@ button.vtab-btn.active {
     box-sizing: border-box;
 }
 
-/* ② 関数画面タブ（一面コード入力欄） */
+/* ② JS変換タブレイアウト */
 .func-tab-layout {
     display: flex;
     flex-direction: column;
     width: 100%;
     height: 100%;
+    padding: 10px 14px 14px 14px;
+    gap: 8px;
     min-height: 0;
+    box-sizing: border-box;
 }
 
-.func-editor-container {
-    flex: 1;
-    min-height: 0;
-    border-bottom-left-radius: 0;
-    border-bottom-right-radius: 0;
+.js-format-group {
+    display: inline-flex;
+    border: 1px solid #555;
+    border-radius: 4px;
+    overflow: hidden;
 }
-
-.func-line-numbers .line-num {
-    cursor: default;
+button.js-fmt-btn {
+    width: auto;
+    height: auto;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: bold;
+    background-color: #333333;
+    color: #bbbbbb;
+    border: none;
+    border-right: 1px solid #555;
+    border-radius: 0;
+    cursor: pointer;
 }
-.func-line-numbers .line-num:hover {
-    background-color: transparent;
-    color: #858585;
+button.js-fmt-btn:last-child {
+    border-right: none;
+}
+button.js-fmt-btn:hover {
+    background-color: #444444;
+    color: #ffffff;
+}
+button.js-fmt-btn.active {
+    background-color: #007acc;
+    color: #ffffff;
 }
 
 .pane-header {
@@ -292,7 +720,7 @@ button.replace-exec-btn:hover {
     border-bottom-right-radius: 0;
 }
 
-/* 予測変換（サジェストバー） */
+/* 予測変換（サジェストバー：1つ前のデザイン ＋ 灰色の横スクロールバーのみ表示） */
 .suggest-bar {
     flex: 0 0 58px;
     height: 58px;
@@ -314,11 +742,19 @@ button.replace-exec-btn:hover {
     white-space: nowrap;
     user-select: none;
     box-sizing: border-box;
-    scrollbar-width: none;
 }
 .suggest-bar::-webkit-scrollbar {
-    display: none;
-    height: 0;
+    height: 6px;
+}
+.suggest-bar::-webkit-scrollbar-track {
+    background: transparent;
+}
+.suggest-bar::-webkit-scrollbar-thumb {
+    background-color: #4a4a4a;
+    border-radius: 3px;
+}
+.suggest-bar::-webkit-scrollbar-thumb:hover {
+    background-color: #666;
 }
 .suggest-placeholder {
     color: #888;
@@ -827,271 +1263,7 @@ button.set-mem-btn:hover { background-color: #b36e32; }
 .array-item-val::-webkit-scrollbar { display: none; height: 0; }
 .memory-empty { color: #666; font-size: 12px; text-align: center; margin-top: 20px; font-family: var(--vscode-font); }
 
-/* ③ インポート画面タブ専用レイアウト */
-.import-tab-layout {
-    width: 100%;
-    height: 100%;
-    background-color: #252526;
-    border: 1px solid #444;
-    border-radius: 6px;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    box-sizing: border-box;
-}
-.import-tab-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    padding: 10px 16px;
-    background-color: #2d2d2d;
-    border-bottom: 1px solid #444;
-    flex-shrink: 0;
-}
-.import-tab-header h3 {
-    margin: 0;
-    font-size: 15px;
-    color: #e0e0e0;
-}
-.import-header-title {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-}
-button.import-all-btn {
-    background-color: #6b46c1;
-    border-color: #805ad5;
-    color: #fff;
-    font-weight: bold;
-    padding: 5px 12px;
-    font-size: 13px;
-}
-button.import-all-btn:hover {
-    background-color: #553c9a;
-}
-.import-modal-body {
-    flex: 1;
-    min-height: 0;
-    padding: 12px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    overflow: hidden;
-}
-.import-modal-body.drag-over {
-    background-color: rgba(107, 70, 193, 0.15);
-    outline: 2px dashed #9f7aea;
-    outline-offset: -6px;
-}
-
-.asset-tier {
-    flex: 1 1 0;
-    min-height: 0;
-    background-color: #1e1e1e;
-    border: 1px solid #3c3c3c;
-    border-radius: 6px;
-    padding: 8px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    box-sizing: border-box;
-    overflow: hidden;
-}
-.asset-tier-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    flex-shrink: 0;
-    height: 24px;
-}
-.asset-tier-title {
-    font-size: 14px;
-    font-weight: bold;
-    color: #9cdcfe;
-}
-.asset-tier-title small {
-    color: #888;
-    font-weight: normal;
-}
-
-.asset-row-list {
-    flex: 1 1 0;
-    min-height: 0;
-    height: 100%;
-    display: flex;
-    flex-direction: row;
-    align-items: stretch;
-    gap: 12px;
-    overflow-x: auto;
-    overflow-y: hidden;
-    padding-bottom: 4px;
-    box-sizing: border-box;
-    scrollbar-width: thin;
-}
-.asset-row-list::-webkit-scrollbar {
-    height: 6px;
-}
-.asset-row-list::-webkit-scrollbar-thumb {
-    background-color: #555;
-    border-radius: 3px;
-}
-.asset-empty {
-    color: #666;
-    font-size: 13px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 100%;
-    height: 100%;
-    font-family: var(--vscode-font);
-}
-
-.asset-card {
-    width: 180px;
-    min-width: 180px;
-    max-width: 180px;
-    height: 100%;
-    background-color: #2b2b2c;
-    border: 1px solid #4a4a4a;
-    border-radius: 6px;
-    padding: 6px 8px;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: 4px;
-    box-sizing: border-box;
-    flex-shrink: 0;
-    overflow: hidden;
-}
-.asset-card-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 4px;
-    height: 24px;
-    flex-shrink: 0;
-}
-
-.asset-name-input {
-    flex: 1;
-    min-width: 0;
-    height: 22px;
-    background-color: #1e1e1e;
-    color: #e0e0e0;
-    border: 1px solid #444;
-    border-radius: 3px;
-    padding: 1px 5px;
-    font-family: var(--vscode-font);
-    font-size: 12px;
-    font-weight: bold;
-    box-sizing: border-box;
-    outline: none;
-    transition: border-color 0.15s, background-color 0.15s;
-}
-.asset-name-input:hover {
-    border-color: #666;
-}
-.asset-name-input:focus {
-    border-color: #007acc;
-    background-color: #141414;
-    color: #ffffff;
-}
-
-button.asset-del-btn {
-    width: 22px;
-    height: 22px;
-    font-size: 13px;
-    line-height: 1;
-    background: #3c3c3c;
-    color: #ff8080;
-    border-radius: 3px;
-    padding: 0;
-    flex-shrink: 0;
-}
-button.asset-del-btn:hover {
-    background: #b33939;
-    color: #fff;
-}
-
-.asset-preview-box {
-    position: relative;
-    flex: 1 1 0;
-    width: 100%;
-    min-height: 0;
-    background-color: #161616;
-    border: 1px solid #333;
-    border-radius: 4px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-    box-sizing: border-box;
-}
-.asset-preview-box img {
-    position: absolute;
-    top: 4px;
-    left: 4px;
-    width: calc(100% - 8px);
-    height: calc(100% - 8px);
-    max-width: calc(100% - 8px);
-    max-height: calc(100% - 8px);
-    object-fit: contain;
-    display: block;
-}
-.asset-font-sample {
-    font-size: 16px;
-    color: #ce9178;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    padding: 0 6px;
-}
-.asset-text-sample {
-    font-family: var(--vscode-font);
-    font-size: 11px;
-    color: #bbb;
-    line-height: 1.3;
-    width: 100%;
-    height: 100%;
-    padding: 4px 6px;
-    box-sizing: border-box;
-    overflow: hidden;
-    word-break: break-all;
-}
-.asset-card-meta {
-    font-family: var(--vscode-font);
-    font-size: 11px;
-    color: #9cdcfe;
-    background-color: #222;
-    padding: 2px 6px;
-    border-radius: 3px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    height: 18px;
-    flex-shrink: 0;
-}
-.asset-meta-type {
-    color: #888;
-    font-size: 10px;
-}
-.asset-meta-size {
-    color: #4ec9b0;
-    font-weight: bold;
-    font-size: 11px;
-}
-button.asset-play-btn {
-    padding: 5px 12px;
-    font-size: 12px;
-    background-color: #0f8f62;
-    width: auto;
-    height: auto;
-}
-button.asset-play-btn:hover {
-    background-color: #0b6b49;
-}
-
-/* ④ 設定画面タブ専用レイアウト */
+/* ③ 設定画面タブ専用レイアウト */
 .settings-tab-layout {
     width: 100%;
     height: 100%;
@@ -1214,12 +1386,29 @@ button.asset-play-btn:hover {
     justify-content: center;
     background-color: #1e1e1e;
     overflow: hidden;
-    position: relative; 
+    position: relative;
 }
 canvas#casic-main-canvas {
     background-color: #ffffff;
     display: block;
     transform-origin: top left;
+    image-rendering: pixelated;
+}
+button.modal-close-btn {
+    width: 24px;
+    height: 24px;
+    background: transparent;
+    color: #ccc;
+    border: none;
+    cursor: pointer;
+    line-height: 1;
+    padding: 0;
+    font-size: 18px;
+    font-weight: normal;
+}
+button.modal-close-btn:hover {
+    background: transparent;
+    color: #ff6b6b;
 }
 
 /* Canvas全画面表示用のスタイル */
@@ -1231,10 +1420,10 @@ canvas#casic-main-canvas {
     height: 100vh !important;
     border: none;
     border-radius: 0;
-    z-index: 1050; /* ほかのすべての要素より前面に */
+    z-index: 1050;
 }
 .floating-window.canvas-fullscreen .floating-header {
-    display: none; /* 全画面時はヘッダーを隠す */
+    display: none;
 }
 .floating-window.canvas-fullscreen .floating-body {
     display: flex;
@@ -1242,7 +1431,7 @@ canvas#casic-main-canvas {
     justify-content: center;
     width: 100%;
     height: 100%;
-    background-color: #000; /* 全画面時は背景を黒に */
+    background-color: #000;
 }
 .floating-window.canvas-fullscreen canvas#casic-main-canvas {
     position: static;

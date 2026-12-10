@@ -2,9 +2,12 @@
 // CASIC スタンドアロンJSランタイム & HTMLテンプレート生成 (casic-transpile-runtime.js)
 // ==========================================
 
-function buildStandaloneRuntimeJsCode(initialInputStr, importedTextsMap, includeGameSubsystems, usedBuiltinsSet) {
+function buildStandaloneRuntimeJsCode(initialInputStr, importedTextsMap, includeGameSubsystems, usedBuiltinsSet, options) {
     const cleanInitInput = String(initialInputStr || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
     const used = usedBuiltinsSet || new Set();
+    const opts = options || {};
+    const embeddedAssets = opts.embeddedAssets || { images: {}, audios: {}, fonts: {} };
+    const usesDynamicVar = Boolean(opts.usesDynamicVar);
 
     const needHash64 = used.has('hash') || used.has('hrand') || used.has('hrand.');
     const needHrand = used.has('hrand') || used.has('hrand.');
@@ -30,6 +33,9 @@ includeGameSubsystems
 '    const _SURROGATE_RE = /[\\uD800-\\uDFFF]/;',
 '    const _TOK_RE = /[^\\s\\u3000]+/g;',
 '    const _FILES = ' + JSON.stringify(importedTextsMap || {}) + ';',
+    includeGameSubsystems
+        ? ('    const _EMBEDDED = ' + JSON.stringify(embeddedAssets) + ';')
+        : '',
 '    let _rawInput = ' + JSON.stringify(cleanInitInput) + ';',
 '    if (typeof process !== "undefined" && process.stdin && typeof require === "function") {',
 '        try {',
@@ -44,8 +50,63 @@ includeGameSubsystems
 '    let _afterTasks = [], _watched = {}, _saveStore = {};',
 '    let _gameMode = false;',
 '    const _EXIT_SIGNAL = { __casicExit: true };',
-'    function hasSurrogate(s) { return _SURROGATE_RE.test(s); }'
+'    function hasSurrogate(s) { return _SURROGATE_RE.test(s); }',
+'    function _normPath(p) {',
+'        let s = clean(p).replace(/\\\\/g, "/");',
+'        while (s.startsWith("./")) s = s.slice(2);',
+'        while (s.startsWith("/")) s = s.slice(1);',
+'        return s.replace(/\\/+/g, "/");',
+'    }'
     ];
+
+    const dynamicVarLines = usesDynamicVar ? [
+'',
+'    // --- 動的変数アクセス var() サブシステム ---',
+'    let _dynGlobalReg = {};',
+'    const _dynGlobalExtras = Object.create(null);',
+'    const _dynLocalStack = [];',
+'    function _toCasicKey(str) {',
+'        return clean(str).replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));',
+'    }',
+'    function regGlobalVars(reg) { _dynGlobalReg = reg || {}; }',
+'    function pushLocalScope(reg) { _dynLocalStack.push({ reg: reg || {}, extras: Object.create(null) }); }',
+'    function popLocalScope() { _dynLocalStack.pop(); }',
+'    function varGet(nameVal) {',
+'        const k = _toCasicKey(disp(nameVal));',
+'        if (!k || k === "_") return "";',
+'        if (k === "true") return 1;',
+'        if (k === "false") return 0;',
+        includeGameSubsystems
+            ? '        if (_gameMode && (k === "mouse_x" || k === "mouse_y" || k === "mouse_wheel")) return getSysVar(k, 0);'
+            : '',
+'        if (_dynLocalStack.length > 0) {',
+'            const top = _dynLocalStack[_dynLocalStack.length - 1];',
+'            if (Object.prototype.hasOwnProperty.call(top.reg, k)) return top.reg[k][0]();',
+'            if (k.startsWith("_")) return Object.prototype.hasOwnProperty.call(top.extras, k) ? top.extras[k] : "";',
+'        }',
+'        if (Object.prototype.hasOwnProperty.call(_dynGlobalReg, k)) return _dynGlobalReg[k][0]();',
+'        return Object.prototype.hasOwnProperty.call(_dynGlobalExtras, k) ? _dynGlobalExtras[k] : "";',
+'    }',
+'    function varSetOp(nameVal, op, rhs) {',
+'        const k = _toCasicKey(disp(nameVal));',
+'        if (!k || k === "_" || k === "true" || k === "false") return;',
+        includeGameSubsystems
+            ? '        if (_gameMode && (k === "mouse_x" || k === "mouse_y" || k === "mouse_wheel")) return;'
+            : '',
+'        const oldVal = varGet(k);',
+'        let nextVal;',
+'        if (op === "=") nextVal = toVarStr(rhs);',
+'        else if (op === "&=") nextVal = disp(oldVal) + disp(rhs);',
+'        else nextVal = numOp(oldVal, rhs, op.slice(0, -1));',
+'        if (_dynLocalStack.length > 0) {',
+'            const top = _dynLocalStack[_dynLocalStack.length - 1];',
+'            if (Object.prototype.hasOwnProperty.call(top.reg, k)) { top.reg[k][1](nextVal); return; }',
+'            if (k.startsWith("_")) { top.extras[k] = nextVal; return; }',
+'        }',
+'        if (Object.prototype.hasOwnProperty.call(_dynGlobalReg, k)) { _dynGlobalReg[k][1](nextVal); return; }',
+'        _dynGlobalExtras[k] = nextVal;',
+'    }'
+    ] : [];
 
     const gameSubsystemLines = includeGameSubsystems ? [
 '',
@@ -120,12 +181,13 @@ includeGameSubsystems
 '    const _imgCache = Object.create(null);',
 '    const _imgAlphaCache = new WeakMap();',
 '    function _loadImg(srcName, onReady) {',
-'        const s = clean(srcName); if (!s) return null;',
+'        const s = _normPath(srcName); if (!s) return null;',
+'        const sLower = s.toLowerCase();',
 '        if (typeof getImportedImage === "function") {',
 '            const a = getImportedImage(s);',
 '            if (a && a.img) return a.img;',
 '        }',
-'        let ent = _imgCache[s];',
+'        let ent = _imgCache[sLower];',
 '        if (ent) {',
 '            if (ent.ready) return ent.img;',
 '            if (!ent.failed && onReady) ent.waiters.push(onReady);',
@@ -134,14 +196,15 @@ includeGameSubsystems
 '        if (typeof Image === "undefined") return null;',
 '        const img = new Image();',
 '        ent = { img, ready: false, failed: false, waiters: onReady ? [onReady] : [] };',
-'        _imgCache[s] = ent;',
+'        _imgCache[sLower] = ent;',
 '        img.onload = () => {',
 '            ent.ready = true;',
 '            const ws = ent.waiters.slice(); ent.waiters.length = 0;',
 '            for (let i = 0; i < ws.length; i++) ws[i](img);',
 '        };',
 '        img.onerror = () => { ent.failed = true; ent.waiters.length = 0; };',
-'        img.src = s;',
+'        const embeddedUrl = (_EMBEDDED.images && Object.prototype.hasOwnProperty.call(_EMBEDDED.images, sLower)) ? _EMBEDDED.images[sLower] : null;',
+'        img.src = embeddedUrl || s;',
 '        if (img.complete && img.naturalWidth > 0) {',
 '            ent.ready = true; ent.waiters.length = 0;',
 '            return img;',
@@ -423,8 +486,12 @@ includeGameSubsystems
 '        const color = d.color !== undefined ? String(d.color) : "#000000", alpha = d.alpha !== undefined ? Number(d.alpha) : 1;',
 '        let font = String(d.font || "sans-serif");',
 '        if (typeof resolveCasicFontFamily === "function") font = resolveCasicFontFamily(font);',
-'        else if (font.toLowerCase() === "pixel" || font.toLowerCase() === "dotgothic16") font = "\\"DotGothic16\\", sans-serif";',
-'        else if (font.toLowerCase() === "marugo" || font.toLowerCase() === "zen maru gothic") font = "\\"Zen Maru Gothic\\", sans-serif";',
+'        else {',
+'            const fNorm = _normPath(font).toLowerCase();',
+'            if (_EMBEDDED.fonts && Object.prototype.hasOwnProperty.call(_EMBEDDED.fonts, fNorm)) font = "\\"" + _EMBEDDED.fonts[fNorm] + "\\", sans-serif";',
+'            else if (fNorm === "pixel" || fNorm === "dotgothic16") font = "\\"DotGothic16\\", sans-serif";',
+'            else if (fNorm === "marugo" || fNorm === "zen maru gothic") font = "\\"Zen Maru Gothic\\", sans-serif";',
+'        }',
 '        const al = String(d.align || "left").toLowerCase(), val = String(d.valign || "up").toLowerCase();',
 '        _drawSharp(alpha, (tCtx) => {',
 '            tCtx.font = size + "px " + font; tCtx.fillStyle = color;',
@@ -450,11 +517,14 @@ includeGameSubsystems
 '    }',
 '    function a_play(opt, args) {',
 '        if (typeof Audio === "undefined" || !args.length) return;',
-'        const d = opt ? toDict(opt) : {}, s1 = disp(args[0]), s2 = args.length > 1 ? disp(args[1]) : "";',
-'        let url = s1, fileKey = clean(s1).toLowerCase();',
+'        const d = opt ? toDict(opt) : {}, s1 = _normPath(disp(args[0])), s2 = args.length > 1 ? disp(args[1]) : "";',
+'        const sLower = s1.toLowerCase();',
+'        let url = s1, fileKey = sLower;',
 '        if (typeof getImportedAudio === "function") {',
 '            const a = getImportedAudio(s1);',
 '            if (a && a.url) { url = a.url; if (a.key) fileKey = a.key.toLowerCase(); }',
+'        } else if (_EMBEDDED.audios && Object.prototype.hasOwnProperty.call(_EMBEDDED.audios, sLower)) {',
+'            url = _EMBEDDED.audios[sLower];',
 '        }',
 '        const aud = new Audio(url);',
 '        aud.volume = Math.max(0, Math.min(1, d.vol !== undefined ? Number(d.vol) : 1));',
@@ -471,7 +541,7 @@ includeGameSubsystems
 '            });',
 '        }',
 '        aud.play().catch(() => {});',
-'        _gfx.audioList.push({ audio: aud, file: fileKey, rawFile: clean(s1).toLowerCase(), tag: s2 });',
+'        _gfx.audioList.push({ audio: aud, file: fileKey, rawFile: sLower, tag: s2 });',
 '    }',
 '    function a_stop(opt, args) {',
 '        const s = args && args.length ? clean(disp(args[0])) : "";',
@@ -479,7 +549,7 @@ includeGameSubsystems
 '            for (const item of _gfx.audioList) item.audio.pause();',
 '            _gfx.audioList = []; return;',
 '        }',
-'        const isExt = _AUDIO_EXT_RE.test(s), sLower = s.toLowerCase();',
+'        const isExt = _AUDIO_EXT_RE.test(s), sLower = _normPath(s).toLowerCase();',
 '        _gfx.audioList = _gfx.audioList.filter(item => {',
 '            const hit = isExt ? (item.file === sLower || item.rawFile === sLower) : (item.tag === s);',
 '            if (hit) item.audio.pause();',
@@ -791,7 +861,7 @@ includeGameSubsystems
 '    }',
 '    function allin() { return _inPtr >= _rawInput.length ? "" : _rawInput.slice(_inPtr); }',
 '    function resetin() { _inPtr = 0; }',
-'    function filein(name) { const k = clean(disp(name)).toLowerCase(); _rawInput = (_FILES[k] || "").replace(/[\\u200B-\\u200D\\uFEFF]/g, "").replace(/\\r\\n/g, "\\n"); _inPtr = 0; }',
+'    function filein(name) { const k = _normPath(disp(name)).toLowerCase(); _rawInput = (_FILES[k] || "").replace(/[\\u200B-\\u200D\\uFEFF]/g, "").replace(/\\r\\n/g, "\\n"); _inPtr = 0; }',
 '    function out(val, sep, nl) { const s = typeof val === "number" ? String(val) : (Array.isArray(val) ? val.map(disp).join(sep) : (isDict(val) ? fmtJson(val) : disp(val))); _outBuf.push(nl ? (s + "\\n") : s); }',
 '    function flushOutput() {',
         includeGameSubsystems ? '        _flushCanvas();' : '',
@@ -1065,8 +1135,9 @@ includeGameSubsystems
         ].join('\n') : '',
 '        if (name === "tps") { const n = _now(); if (_lastTickTime === null) return 0; const d = n - _lastTickTime; return d <= 0 ? 0 : String(Number((1000 / d).toPrecision(15))); }',
 '        if (name === "time") return fmtFloat(Number(Math.max(0, (_now() - _startTime) / 1000).toPrecision(15)));',
-'        if (name === "file") { const k = clean(disp(args[0])).toLowerCase(); return _FILES[k] || ""; }',
+'        if (name === "file") { const k = _normPath(disp(args[0])).toLowerCase(); return _FILES[k] || ""; }',
 '        if (name === "load") return load(args[0]);',
+        usesDynamicVar ? '        if (name === "var") return varGet(args[0]);' : '',
 '        return "";',
 '    }',
 '',
@@ -1080,6 +1151,9 @@ includeGameSubsystems
         includeGameSubsystems
             ? '        game, isGameMode, getSysVar, wait, frame, stop, fetchCmd,\n        g_size, g_smooth, g_clear, g_line, g_poly, g_rect, g_circle, g_image, g_text, a_play, a_stop,\n        getCanvasLogicalSize, rerenderCanvas: _renderComposite,'
             : '',
+        usesDynamicVar
+            ? '        regGlobalVars, pushLocalScope, popLocalScope, varGet, varSetOp,'
+            : '',
 '        f_abs, f_not, f_sqrt, f_round, f_floor, f_ceil, f_trunc,',
 '        f_min, f_max, f_sum, f_len, f_clamp, f_find, f_bs,',
 '        f_ord, f_chr, f_str, f_num, f_big, f_if,',
@@ -1090,6 +1164,7 @@ includeGameSubsystems
     ];
 
     return headerLines
+        .concat(dynamicVarLines)
         .concat(gameSubsystemLines)
         .concat(coreLines)
         .concat(gameControlLines)
@@ -1098,7 +1173,18 @@ includeGameSubsystems
         .join('\n');
 }
 
-function buildStandaloneHtmlDocument(jsCode) {
+function buildStandaloneHtmlDocument(jsCode, fontFaces) {
+    const fontCssLines = [];
+    if (Array.isArray(fontFaces)) {
+        for (let i = 0; i < fontFaces.length; i++) {
+            const ff = fontFaces[i];
+            fontCssLines.push(
+                '        @font-face { font-family: ' + JSON.stringify(ff.family) + '; src: url(' + JSON.stringify(ff.srcUrl) + '); }'
+            );
+        }
+    }
+    const safeJsCode = String(jsCode || '').replace(/<\/script>/gi, '<\\/script>');
+
     return [
 '<!DOCTYPE html>',
 '<html lang="ja">',
@@ -1110,6 +1196,7 @@ function buildStandaloneHtmlDocument(jsCode) {
 '    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>',
 '    <link href="https://fonts.googleapis.com/css2?family=DotGothic16&family=Zen+Maru+Gothic:wght@400;700&display=swap" rel="stylesheet">',
 '    <style>',
+        fontCssLines.join('\n'),
 '        * { box-sizing: border-box; }',
 '        body {',
 '            margin: 0;',
@@ -1180,9 +1267,9 @@ function buildStandaloneHtmlDocument(jsCode) {
 '    window.addEventListener("resize", window._fitCasicCanvas);',
 '    window.addEventListener("DOMContentLoaded", window._fitCasicCanvas);',
 '',
-jsCode,
+safeJsCode,
 '    <\/script>',
 '</body>',
 '</html>'
-    ].join('\n');
+    ].filter(function(line) { return line !== ''; }).join('\n');
 }
