@@ -1,5 +1,5 @@
 // ==========================================
-// 組み込み関数 (1章〜11章) & 関数呼び出しディスパッチ
+// 組み込み関数 (1章〜11章: g_hit, time, g_image hd 対応)
 // ==========================================
 
 function formatCleanMathResult(val) {
@@ -407,6 +407,178 @@ function executeBinarySearchFunction(targetArr, x, opStr) {
     throw new Error('bs関数の第3引数（不等号）には ">=", ">", "<=", "<" のいずれかを指定してください');
 }
 
+// ==========================================
+// g_hit() 用 ピクセル単位不透明当たり判定エンジン
+// ==========================================
+
+const imageAlphaCache = new WeakMap();
+
+function getCachedImageAlphaData(img) {
+    if (!img || !img.width || !img.height) return null;
+    const cached = imageAlphaCache.get(img);
+    if (cached) return cached;
+
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    let data = null;
+    try {
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        const cCtx = c.getContext('2d', { willReadFrequently: true });
+        cCtx.drawImage(img, 0, 0);
+        data = cCtx.getImageData(0, 0, w, h).data;
+    } catch (e) {
+        data = null;
+    }
+    const entry = { w: w, h: h, data: data };
+    imageAlphaCache.set(img, entry);
+    return entry;
+}
+
+function buildImageHitSpec(dictObj, imgName) {
+    const imgAsset = typeof getImportedImage === 'function' ? getImportedImage(imgName) : null;
+    if (!imgAsset || !imgAsset.img) return null;
+
+    const img = imgAsset.img;
+    const alphaInfo = getCachedImageAlphaData(img);
+    if (!alphaInfo) return null;
+
+    const d = dictObj || {};
+    let clipX = 0, clipY = 0, clipW = alphaInfo.w, clipH = alphaInfo.h;
+    if (d['clip'] && d['clip'] !== '' && d['clip'] !== '[]') {
+        const clipArr = Array.isArray(d['clip']) ? d['clip'] : coerceToArray(evaluateExpression(String(d['clip'])));
+        if (clipArr.length >= 4) {
+            clipX = Number(clipArr[0]) || 0;
+            clipY = Number(clipArr[1]) || 0;
+            clipW = Number(clipArr[2]) || alphaInfo.w;
+            clipH = Number(clipArr[3]) || alphaInfo.h;
+            clipY = alphaInfo.h - clipY - clipH;
+        }
+    }
+
+    const w = d['w'] !== undefined && d['w'] !== '' ? Number(d['w']) : clipW;
+    const h = d['h'] !== undefined && d['h'] !== '' ? Number(d['h']) : clipH;
+    if (w <= 0 || h <= 0 || clipW <= 0 || clipH <= 0) return null;
+
+    const x = Number(d['x']) || 0;
+    const y = Number(d['y']) || 0;
+    const cx = d['cx'] !== undefined && d['cx'] !== '' ? Number(d['cx']) : w / 2;
+    const cy = d['cy'] !== undefined && d['cy'] !== '' ? Number(d['cy']) : h / 2;
+    const rot = Number(d['rot']) || 0;
+    const flipx = isCasicTruthy(d['flipx']);
+    const flipy = isCasicTruthy(d['flipy']);
+
+    const rad = rot * Math.PI / 180;
+    const cosR = Math.cos(rad);
+    const sinR = Math.sin(rad);
+
+    // 4隅のローカル座標を CASIC 座標系へ順変換して AABB を計算
+    const corners = [
+        [-cx, -(h - cy)],
+        [-cx + w, -(h - cy)],
+        [-cx + w, cy],
+        [-cx, cy]
+    ];
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < 4; i++) {
+        const fx = flipx ? -corners[i][0] : corners[i][0];
+        const fy = flipy ? -corners[i][1] : corners[i][1];
+        const dx = fx * cosR - fy * sinR;
+        const dy = fx * sinR + fy * cosR;
+        const px = x + dx;
+        const py = y - dy;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+    }
+
+    return {
+        alphaInfo: alphaInfo,
+        clipX: clipX, clipY: clipY, clipW: clipW, clipH: clipH,
+        x: x, y: y, w: w, h: h, cx: cx, cy: cy,
+        cosR: cosR, sinR: sinR, flipx: flipx, flipy: flipy,
+        minX: minX, maxX: maxX, minY: minY, maxY: maxY
+    };
+}
+
+function isOpaqueAtCasicPoint(spec, px, py) {
+    const dx = px - spec.x;
+    const dy = spec.y - py;
+    const fx = dx * spec.cosR + dy * spec.sinR;
+    const fy = -dx * spec.sinR + dy * spec.cosR;
+    const lx = spec.flipx ? -fx : fx;
+    const ly = spec.flipy ? -fy : fy;
+
+    const nx = (lx + spec.cx) / spec.w;
+    const ny = (ly + spec.h - spec.cy) / spec.h;
+    if (nx < 0 || nx >= 1 || ny < 0 || ny >= 1) return false;
+
+    const info = spec.alphaInfo;
+    if (!info.data) return true;
+
+    const ix = Math.floor(spec.clipX + nx * spec.clipW);
+    const iy = Math.floor(spec.clipY + ny * spec.clipH);
+    if (ix < 0 || ix >= info.w || iy < 0 || iy >= info.h) return false;
+
+    return info.data[(iy * info.w + ix) * 4 + 3] > 0;
+}
+
+function isArgDictLike(argRes) {
+    if (!argRes) return false;
+    if (isPlainDictObject(argRes.value)) return true;
+    if (argRes.identName) {
+        const k = argRes.normKey || toCasicKey(argRes.identName);
+        if (hasDictByKey(k)) return true;
+    }
+    if (typeof argRes.value === 'string') {
+        const s = cleanText(argRes.value);
+        if (s.startsWith('{') && s.endsWith('}')) return true;
+    }
+    return false;
+}
+
+function executeGHitFunction(argResults) {
+    if (argResults.length < 4) return 0;
+
+    const dict1 = resolveArgAsDict(argResults[0]);
+    const imgName1 = toDisplayString(argResults[1].value);
+    const spec1 = buildImageHitSpec(dict1, imgName1);
+    if (!spec1) return 0;
+
+    // 第3引数が辞書なら画像同士の重なり判定 g_hit(d1{}, s1, d2{}, s2)
+    if (isArgDictLike(argResults[2])) {
+        const dict2 = resolveArgAsDict(argResults[2]);
+        const imgName2 = toDisplayString(argResults[3].value);
+        const spec2 = buildImageHitSpec(dict2, imgName2);
+        if (!spec2) return 0;
+
+        const ix0 = Math.floor(Math.max(spec1.minX, spec2.minX));
+        const ix1 = Math.ceil(Math.min(spec1.maxX, spec2.maxX));
+        const iy0 = Math.floor(Math.max(spec1.minY, spec2.minY));
+        const iy1 = Math.ceil(Math.min(spec1.maxY, spec2.maxY));
+        if (ix0 > ix1 || iy0 > iy1) return 0;
+
+        for (let py = iy0; py <= iy1; py++) {
+            for (let px = ix0; px <= ix1; px++) {
+                if (isOpaqueAtCasicPoint(spec1, px, py) && isOpaqueAtCasicPoint(spec2, px, py)) {
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+
+    // それ以外は点座標判定 g_hit(d{}, s, x, y)
+    const px = toCasicNum(argResults[2].value);
+    const py = toCasicNum(argResults[3].value);
+    if (px < spec1.minX - 1 || px > spec1.maxX + 1 || py < spec1.minY - 1 || py > spec1.maxY + 1) {
+        return 0;
+    }
+    return isOpaqueAtCasicPoint(spec1, px, py) ? 1 : 0;
+}
+
 function resolveWatchedVarEntry(argRes, funcName) {
     if (!argRes) {
         throw new Error(funcName + '関数には変数を指定してください');
@@ -415,8 +587,8 @@ function resolveWatchedVarEntry(argRes, funcName) {
     if (!rawName || !isValidVarIdentifier(rawName)) {
         throw new Error(funcName + '関数には有効な変数名を指定してください');
     }
-    const key = rawName.toLowerCase();
-    const curVal = getVar(key);
+    const key = toCasicKey(rawName);
+    const curVal = getVarByKey(key);
     if (!Object.prototype.hasOwnProperty.call(state.watchedVars, key)) {
         state.warnings.push('[警告] 変数 "' + rawName + '" はwatch命令で追跡されていないため、' + funcName + '() の呼び出し時点から追跡を開始しました');
         state.watchedVars[key] = { prevVal: curVal };
@@ -727,7 +899,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         return Number.isSafeInteger(tr) ? tr : String(tr);
     }
 
-    // 6 & 7. 文字列・配列共通 & 文字列の関数（非サロゲート高速パス & O(N) uniq）
+    // 6 & 7. 文字列・配列共通 & 文字列の関数
     if (funcNameLower === 'chr') {
         if (args.length === 0) return "";
         const code = Math.trunc(toCasicNum(args[0]));
@@ -1041,7 +1213,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
             "x": 0, "y": 0, "w": "", "h": "",
             "rot": 0, "cx": "", "cy": "",
             "flipx": 0, "flipy": 0, "alpha": 1,
-            "clip": "", "hue": 0
+            "clip": "", "hue": 0, "hd": 0
         };
     }
     if (funcNameLower === 'g_text') {
@@ -1072,7 +1244,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         return isAhkKeyMatchedInSet(keyInputState.releasedSinceLastTick, toDisplayString(args[0])) ? 1 : 0;
     }
 
-    // 11. その他の関数 (g_color, fps, tps, load, prev, changed)
+    // 11. その他の関数 (g_color, g_hit, fps, tps, time, load, prev, changed)
     if (funcNameLower === 'g_color') {
         const x = (args.length >= 1 && cleanText(args[0]) !== '') ? toCasicNum(args[0]) : 0;
         const y = (args.length >= 2 && cleanText(args[1]) !== '') ? toCasicNum(args[1]) : 0;
@@ -1080,6 +1252,9 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
             return casicCanvas.getPixelColorHex(x, y);
         }
         return "#ffffff";
+    }
+    if (funcNameLower === 'g_hit') {
+        return executeGHitFunction(argResults);
     }
     if (funcNameLower === 'fps') {
         const now = performance.now();
@@ -1099,6 +1274,12 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         const diff = now - state.lastTickTime;
         if (diff <= 0) return 0;
         return formatCleanMathResult(1000 / diff);
+    }
+    if (funcNameLower === 'time') {
+        const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        const start = (typeof state.execStartTime === 'number') ? state.execStartTime : now;
+        const elapsedSec = Math.max(0, (now - start) / 1000);
+        return formatFloatStorage(Number(elapsedSec.toPrecision(15)));
     }
     if (funcNameLower === 'load') {
         if (args.length === 0) return "";

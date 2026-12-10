@@ -605,6 +605,7 @@ const state = {
     warnings: [],
     isAborting: false,
     isStepMode: false,
+    execStartTime: (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(),
     lastTickTime: null,
     lastFrameTime: null
 };
@@ -660,10 +661,10 @@ const BUILTIN_FUNCTION_NAMES = new Set([
     'unescape', 'base64', 'unbase64', 'file', 'at',
     'join', 'grid', 'flat', 'bs', 'uniq',
     'has', 'keys', 'json',
-    'g_shape', 'g_image', 'g_text', 'g_color',
+    'g_shape', 'g_image', 'g_text', 'g_color', 'g_hit',
     'a_sound',
     'key', 'key_up', 'key_down',
-    'fps', 'tps', 'load', 'prev', 'changed'
+    'fps', 'tps', 'time', 'load', 'prev', 'changed'
 ]);
 
 const ASSIGN_OPS = ['/.=', '+=', '-=', '&=', '*=', '/=', '%=', '='];
@@ -697,7 +698,6 @@ function resolveVarScope(rawName) {
     return { isLocal: false, frame: null, key: key };
 }
 
-// 事前正規化済みキー (key) による超高速変数取得
 function getVarByKey(key) {
     if (state.hasAsyncTempVars && Object.prototype.hasOwnProperty.call(state.asyncTempVars, key)) {
         return state.asyncTempVars[key];
@@ -721,7 +721,6 @@ function getVarByKey(key) {
     return val !== undefined ? val : "";
 }
 
-// 事前正規化済みキー (key) による超高速変数代入
 function setVarByKey(key, val) {
     if (key === 'true' || key === 'false') return;
     if (state.isGameMode && (key === 'mouse_x' || key === 'mouse_y' || key === 'mouse_wheel')) return;

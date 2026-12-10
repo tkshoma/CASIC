@@ -1145,7 +1145,7 @@ function executeOutputCommand(cmdLower, restRaw) {
 }
 
 // ==========================================
-// 5. 描画・音声命令（g_*, a_*）の実行（マス中心座標系 (x+0.5, H-0.5-y) 準拠）
+// 5. 描画・音声命令（g_*, a_*）の実行（hd 高解像度オーバーレイ対応）
 // ==========================================
 
 const activeAudios = { _list: [] };
@@ -1406,7 +1406,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         const img = imgAsset.img;
         let clipX = 0, clipY = 0, clipW = img.width, clipH = img.height;
         if (d['clip'] && d['clip'] !== '' && d['clip'] !== '[]') {
-            const clipArr = coerceToArray(evaluateExpression(d['clip']));
+            const clipArr = Array.isArray(d['clip']) ? d['clip'] : coerceToArray(evaluateExpression(String(d['clip'])));
             if (clipArr.length >= 4) {
                 clipX = Number(clipArr[0]) || 0;
                 clipY = Number(clipArr[1]) || 0;
@@ -1427,6 +1427,17 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         const flipx = isCasicTruthy(d['flipx']);
         const flipy = isCasicTruthy(d['flipy']);
         const hue = Number(d['hue']) || 0;
+        const hd = isCasicTruthy(d['hd']);
+
+        if (hd && typeof casicCanvas.addHdImageDraw === 'function') {
+            casicCanvas.addHdImageDraw({
+                img: img,
+                clipX: clipX, clipY: clipY, clipW: clipW, clipH: clipH,
+                x: x, y: y, w: w, h: h, cx: cx, cy: cy,
+                rot: rot, alpha: alpha, flipx: flipx, flipy: flipy, hue: hue
+            });
+            return;
+        }
 
         offCtx.save();
         offCtx.imageSmoothingEnabled = casicCanvas.isSmooth();

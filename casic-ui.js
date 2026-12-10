@@ -1852,6 +1852,7 @@ async function runMainAsync() {
         state.isAborting = false;
         state.isStepMode = false;
         const funcErrs = syncMainFunctions();
+        state.execStartTime = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
         const code = document.getElementById('code').value;
         const res = await executeCasicCodeAsync(code, 1, false);
         appendOutputAndErrors(res.output, funcErrs.concat(res.errors), false, 'All', res.warnings);
@@ -1877,6 +1878,7 @@ async function stepMainAsync() {
         state.isAborting = false;
         state.totalSteps = 0;
         state.asyncTempVars = {};
+        state.hasAsyncTempVars = false;
         const funcErrs = syncMainFunctions();
         const lines = getMainCodeLinesArray();
         if (state.pc >= lines.length || state.pc < 0) {
@@ -1913,6 +1915,7 @@ async function runClickedLineAsync(lineIdx) {
         state.isAborting = false;
         state.totalSteps = 0;
         state.asyncTempVars = {};
+        state.hasAsyncTempVars = false;
         const funcErrs = syncMainFunctions();
         const lines = getMainCodeLinesArray();
         if (lineIdx < 0 || lineIdx >= lines.length) {
@@ -1952,6 +1955,7 @@ async function runSubAsync(num) {
         state.isAborting = false;
         state.totalSteps = 0;
         state.asyncTempVars = {};
+        state.hasAsyncTempVars = false;
         state.isStepMode = false;
         const funcErrs = syncMainFunctions();
         const subEl = document.getElementById('sub-code' + num);
@@ -1972,7 +1976,7 @@ async function runSubAsync(num) {
 async function executeCommandLineStringAsync(cmdText) {
     const trimmed = cleanText(cmdText);
     if (trimmed === '') return;
-    
+
     if (isExecutionRunning) {
         abortCurrentExecution();
         return;
@@ -1984,6 +1988,7 @@ async function executeCommandLineStringAsync(cmdText) {
         state.isAborting = false;
         state.totalSteps = 0;
         state.asyncTempVars = {};
+        state.hasAsyncTempVars = false;
         state.isStepMode = false;
         const funcErrs = syncMainFunctions();
         const res = await executeCasicCodeAsync(cmdText, 1, true);
@@ -2046,7 +2051,7 @@ function resetEngine() {
     if (isExecutionRunning) {
         abortCurrentExecution();
     }
-    
+
     if (typeof casicCanvas !== 'undefined') casicCanvas.reset();
     if (typeof activeAudios !== 'undefined') {
         if (Array.isArray(activeAudios._list)) {
@@ -2062,7 +2067,7 @@ function resetEngine() {
     if (typeof resetKeyTickState === 'function') {
         resetKeyTickState();
     }
-    
+
     state.vars = {};
     state.arrays = {};
     state.dicts = {};
@@ -2075,6 +2080,7 @@ function resetEngine() {
     state.afterTasks = [];
     state.watchedVars = {};
     state.asyncTempVars = {};
+    state.hasAsyncTempVars = false;
     state.inputPtr = 0;
     state.customInputText = null;
     state.isGameMode = false;
@@ -2086,10 +2092,11 @@ function resetEngine() {
     state.pc = 0;
     state.totalSteps = 0;
     state.warnings = [];
-    
+
     state.isAborting = false;
     state.isStepMode = false;
-    
+
+    state.execStartTime = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     state.lastTickTime = null;
     state.lastFrameTime = null;
 
