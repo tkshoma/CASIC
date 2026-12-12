@@ -170,7 +170,7 @@ function isDigitChar(ch) {
 function isReservedSymbolChar(ch) {
     if (!ch) return true;
     if (isSpaceChar(ch)) return true;
-    const symbols = '+-*/%&|!<>=' + CHAR_CARET + CHAR_MUL_U + CHAR_DIV_U + '~()[]{}:,."' + "'" + '#' + CHAR_BSLASH + '$\r\n';
+    const symbols = '+-*/%&|!<>=' + CHAR_CARET + CHAR_MUL_U + CHAR_DIV_U + '~()[]{}:;,."' + "'" + '#' + CHAR_BSLASH + '$\r\n';
     return symbols.indexOf(ch) !== -1;
 }
 
@@ -598,6 +598,7 @@ const state = {
     watchedVars: {},
     asyncTempVars: {},
     hasAsyncTempVars: false,
+    deferredErrors: [],
     inputPtr: 0,
     customInputText: null,
     cachedInputRaw: null,
@@ -679,8 +680,6 @@ const BUILTIN_FUNCTION_NAMES = new Set([
 const ASSIGN_OPS = ['/.=', '+=', '-=', '&=', '*=', '/=', '%=', '='];
 
 // フォルダ名前空間を考慮したユーザー定義関数の解決
-// - ドット含む場合: ルートからの絶対フォルダパスとして検索 (例: enemy.ai.move)
-// - ドットなし: 現在のフォルダ階層 → ルート直下 の順に検索
 function resolveUserFunction(callNameKey, callerNamespace) {
     const key = toCasicKey(callNameKey);
     if (!key) return null;

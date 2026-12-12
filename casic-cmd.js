@@ -310,7 +310,9 @@ function tryExecuteBracketAssignment(trimmed) {
         throw new Error('配列全体 a[] に対する "' + op + '" 代入は定義されていません');
     }
 
-    const indexExprs = splitTopLevelComma(insideBracket);
+    // カンマ区切りまたはセミコロン区切り（逆順展開）の添字リストを解析
+    const parsedIndices = parseBracketIndexExprList(insideBracket);
+    const indexExprs = parsedIndices.exprs;
     const indices = indexExprs.map(function(expr) {
         const v = evaluateExpression(expr);
         const parsedNum = parseCasicNumber(v);
@@ -993,6 +995,36 @@ function resolveInSeparatorOption(optStr) {
     return toDisplayString(evaluateExpression(s));
 }
 
+function readNestedInputBlock(subDims, depth, customSep) {
+    const len = subDims[depth];
+    if (len <= 0) {
+        return { value: [], eof: false, consumed: false };
+    }
+    if (depth === subDims.length - 1) {
+        const arr = [];
+        for (let i = 0; i < len; i++) {
+            const tokRes = readNextInputToken(customSep, true);
+            if (tokRes.eof) {
+                return { value: arr.length > 0 ? arr : null, eof: true, consumed: arr.length > 0 };
+            }
+            arr.push(toVarStorage(String(tokRes.token)));
+        }
+        return { value: arr, eof: false, consumed: true };
+    }
+
+    const arr = [];
+    let anyConsumed = false;
+    for (let i = 0; i < len; i++) {
+        const sub = readNestedInputBlock(subDims, depth + 1, customSep);
+        if (sub.value !== null) arr.push(sub.value);
+        if (sub.consumed) anyConsumed = true;
+        if (sub.eof) {
+            return { value: arr.length > 0 ? arr : null, eof: true, consumed: anyConsumed };
+        }
+    }
+    return { value: arr, eof: false, consumed: anyConsumed };
+}
+
 function executeInCommand(restRaw) {
     const parsed = parseCommandOptionAndTarget(restRaw);
     const customSep = resolveInSeparatorOption(parsed.optStr);
@@ -1013,14 +1045,33 @@ function executeInCommand(restRaw) {
                 throw new Error('in命令の配列名が正しくありません: ' + spec.name);
             }
             let maxCount = Infinity;
+            let subDims = [];
             if (spec.bracketInside !== null && spec.bracketInside !== '') {
-                const nVal = evaluateExpression(spec.bracketInside);
-                maxCount = Math.max(0, Math.trunc(toCasicNum(nVal)));
+                const dimInfo = parseBracketIndexExprList(spec.bracketInside);
+                const dimExprs = dimInfo.exprs;
+                if (dimExprs.length === 1) {
+                    if (dimExprs[0] !== '') {
+                        maxCount = Math.max(0, Math.trunc(toCasicNum(evaluateExpression(dimExprs[0]))));
+                    }
+                } else if (dimExprs.length >= 2) {
+                    if (dimExprs[0] === '') {
+                        maxCount = Infinity;
+                    } else {
+                        maxCount = Math.max(0, Math.trunc(toCasicNum(evaluateExpression(dimExprs[0]))));
+                    }
+                    for (let d = 1; d < dimExprs.length; d++) {
+                        if (dimExprs[d] === '') {
+                            throw new Error('in命令の多次元指定では第2次元以降の長さを省略できません: ' + t);
+                        }
+                        subDims.push(Math.max(0, Math.trunc(toCasicNum(evaluateExpression(dimExprs[d])))));
+                    }
+                }
             }
             arrTargets.push({
                 name: spec.name,
                 key: stripArraySuffix(spec.name),
                 maxCount: maxCount,
+                subDims: subDims,
                 addedCount: 0
             });
         } else {
@@ -1062,20 +1113,44 @@ function executeInCommand(restRaw) {
         if (!anyRemainingSlot) break;
 
         let eofReached = false;
+        let roundConsumed = false;
+        let hasFiniteRemaining = false;
+
         for (let i = 0; i < arrTargets.length; i++) {
             const target = arrTargets[i];
             if (target.addedCount >= target.maxCount) continue;
+            if (Number.isFinite(target.maxCount)) hasFiniteRemaining = true;
 
-            const tokRes = readNextInputToken(customSep, true);
-            if (tokRes.eof) {
-                eofReached = true;
-                break;
+            if (target.subDims.length === 0) {
+                const tokRes = readNextInputToken(customSep, true);
+                if (tokRes.eof) {
+                    eofReached = true;
+                    break;
+                }
+                workingArrays[target.key].push(toVarStorage(String(tokRes.token)));
+                target.addedCount++;
+                roundConsumed = true;
+            } else {
+                const hasZeroDim = target.subDims.some(function(v) { return v <= 0; });
+                if (hasZeroDim && !Number.isFinite(target.maxCount)) {
+                    eofReached = true;
+                    break;
+                }
+                const blockRes = readNestedInputBlock(target.subDims, 0, customSep);
+                if (blockRes.value !== null) {
+                    workingArrays[target.key].push(blockRes.value);
+                    target.addedCount++;
+                }
+                if (blockRes.consumed) roundConsumed = true;
+                if (blockRes.eof) {
+                    eofReached = true;
+                    break;
+                }
             }
-            workingArrays[target.key].push(toVarStorage(String(tokRes.token)));
-            target.addedCount++;
         }
 
         if (eofReached) break;
+        if (!roundConsumed && !hasFiniteRemaining) break;
     }
 
     for (let i = 0; i < arrTargets.length; i++) {

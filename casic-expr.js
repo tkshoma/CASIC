@@ -70,7 +70,7 @@ function parseNestedCasicStructure(val) {
 }
 
 // ==========================================
-// 2. コメント除去・行分割・カンマ分割ヘルパー
+// 2. コメント除去・行分割・カンマ/セミコロン分割ヘルパー
 // ==========================================
 
 function isSlashStringStartInLine(str, index) {
@@ -80,7 +80,7 @@ function isSlashStringStartInLine(str, index) {
     }
     if (j < 0) return true;
     const prev = str[j];
-    return prev === '(' || prev === '[' || prev === '{' || prev === ',' ||
+    return prev === '(' || prev === '[' || prev === '{' || prev === ',' || prev === ';' ||
            prev === '=' || prev === '<' || prev === '>' || prev === '!' ||
            prev === '&' || prev === '|' || prev === '+' || prev === '-' ||
            prev === '*' || prev === CHAR_CARET || prev === CHAR_MUL_U || prev === ':';
@@ -90,7 +90,7 @@ function findSlashStringEnd(str, slashIndex) {
     let i = slashIndex + 1;
     while (i < str.length) {
         const ch = str[i];
-        if (isSpaceChar(ch) || ch === ',' || ch === ':' ||
+        if (isSpaceChar(ch) || ch === ',' || ch === ';' || ch === ':' ||
             ch === '(' || ch === ')' || ch === '[' || ch === ']' || ch === '{' || ch === '}') {
             break;
         }
@@ -182,13 +182,14 @@ function splitStatementsByColon(line) {
     return statements;
 }
 
-function splitTopLevelComma(str) {
+function splitTopLevelByChar(str, sepChar) {
     const items = [];
     let current = '';
     let quoteChar = null;
     let parenDepth = 0;
     let bracketDepth = 0;
     let braceDepth = 0;
+    let hasSep = false;
 
     for (let i = 0; i < str.length; i++) {
         const ch = str[i];
@@ -206,7 +207,8 @@ function splitTopLevelComma(str) {
             else if (ch === '{') braceDepth++;
             else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1);
 
-            if (ch === ',' && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+            if (ch === sepChar && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+                hasSep = true;
                 items.push(cleanText(current));
                 current = '';
                 continue;
@@ -214,10 +216,55 @@ function splitTopLevelComma(str) {
         }
         current += ch;
     }
-    if (cleanText(current) !== '' || str.includes(',')) {
+    if (cleanText(current) !== '' || hasSep) {
         items.push(cleanText(current));
     }
     return items;
+}
+
+function splitTopLevelComma(str) {
+    return splitTopLevelByChar(str, ',');
+}
+
+function splitTopLevelSemicolon(str) {
+    return splitTopLevelByChar(str, ';');
+}
+
+function hasTopLevelChar(str, targetChar) {
+    let quoteChar = null;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let braceDepth = 0;
+    for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        if (ch === '"' || ch === "'") {
+            if (quoteChar === null) quoteChar = ch;
+            else if (quoteChar === ch) quoteChar = null;
+            continue;
+        }
+        if (quoteChar === null) {
+            if (ch === '(') parenDepth++;
+            else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+            else if (ch === '[') bracketDepth++;
+            else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+            else if (ch === '{') braceDepth++;
+            else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1);
+            else if (ch === targetChar && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// 配列添字・in命令の次元指定を解析（; 区切りは逆順に反転して返す）
+function parseBracketIndexExprList(insideStr) {
+    const s = cleanText(insideStr);
+    if (s === '') return { exprs: [], isSemicolon: false };
+    if (hasTopLevelChar(s, ';')) {
+        return { exprs: splitTopLevelSemicolon(s).reverse(), isSemicolon: true };
+    }
+    return { exprs: splitTopLevelComma(s), isSemicolon: false };
 }
 
 function extractParenHead(str) {
@@ -256,7 +303,7 @@ function extractParenHead(str) {
 }
 
 // ==========================================
-// 3. 式のトークナイザ & ASTプリコンパイラ（処理順 1〜15 + フォルダ名前空間ドット呼び出し）
+// 3. 式のトークナイザ & ASTプリコンパイラ（処理順 1〜15 + 名前空間ドット + 逆順添字 ;）
 // ==========================================
 
 function tokenizeExpression(exprStr) {
@@ -414,7 +461,7 @@ function tokenizeExpression(exprStr) {
             afterValue = true;
             continue;
         }
-        if (ch === ',' || ch === ':') {
+        if (ch === ',' || ch === ';' || ch === ':') {
             tokens.push({ type: 'PUNC', value: ch });
             i++;
             afterValue = false;
@@ -871,7 +918,7 @@ function buildAstFromTokens(tokens) {
         return parsePostfix();
     }
 
-    // 処理順3: 関数(引数), 配列[番号], 辞書[キー]
+    // 処理順3: 関数(引数), 配列[番号], 配列[n1;n2;...], 辞書[キー]
     function parsePostfix() {
         let node = parsePrimary();
 
@@ -905,8 +952,16 @@ function buildAstFromTokens(tokens) {
                 }
 
                 const indices = [firstExpr];
-                while (matchPunc(',')) {
+                if (matchPunc(';')) {
                     indices.push(parseLogicalOr());
+                    while (matchPunc(';')) {
+                        indices.push(parseLogicalOr());
+                    }
+                    indices.reverse();
+                } else {
+                    while (matchPunc(',')) {
+                        indices.push(parseLogicalOr());
+                    }
                 }
                 if (!matchPunc(']')) throw new Error('配列の要素指定に対応する "]" がありません');
                 if (indices.length === 1) {

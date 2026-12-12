@@ -412,7 +412,7 @@ function preScanSymbolsForTranspile(lines, cfStructure, ctx, functionsOnly = fal
 }
 
 // ==========================================
-// 2. 式のトークナイザ & JSコード生成パーサ（フォルダ名前空間・var()対応）
+// 2. 式のトークナイザ & JSコード生成パーサ（フォルダ名前空間・var()・逆順添字 ; 対応）
 // ==========================================
 
 function transpileArrayLiteralRaw(rawStr, ctx) {
@@ -553,7 +553,7 @@ function tokenizeExpressionForTranspile(exprStr) {
 
         if (ch === '(' || ch === '[' || ch === '{') { tokens.push({ type: 'PUNC', value: ch }); i++; afterValue = false; continue; }
         if (ch === ')' || ch === ']' || ch === '}') { tokens.push({ type: 'PUNC', value: ch }); i++; afterValue = true; continue; }
-        if (ch === ',' || ch === ':') { tokens.push({ type: 'PUNC', value: ch }); i++; afterValue = false; continue; }
+        if (ch === ',' || ch === ';' || ch === ':') { tokens.push({ type: 'PUNC', value: ch }); i++; afterValue = false; continue; }
 
         const twoChars = exprStr.slice(i, i + 2);
         if (twoChars === '**') { tokens.push({ type: 'OP', value: '**' }); i += 2; afterValue = false; continue; }
@@ -996,7 +996,13 @@ function transpileTokensToJsNode(tokens, ctx) {
                 }
 
                 const indices = [firstExpr.code];
-                while (matchPunc(',')) indices.push(parseLogicalOr().code);
+                if (matchPunc(';')) {
+                    indices.push(parseLogicalOr().code);
+                    while (matchPunc(';')) indices.push(parseLogicalOr().code);
+                    indices.reverse();
+                } else {
+                    while (matchPunc(',')) indices.push(parseLogicalOr().code);
+                }
                 if (!matchPunc(']')) throw new Error('配列の要素指定に対応する "]" がありません');
                 if (indices.length === 1) {
                     node = {
@@ -1324,7 +1330,9 @@ function tryTranspileBracketAssignment(trimmed, ctx) {
         throw new Error('配列全体に対する "' + op + '" 代入は定義されていません');
     }
 
-    const indexExprs = splitTopLevelComma(insideBracket).map(function(e) {
+    // カンマ区切りまたはセミコロン区切り（逆順展開）の添字リストを解析
+    const parsedIndices = parseBracketIndexExprList(insideBracket);
+    const indexExprs = parsedIndices.exprs.map(function(e) {
         return transpileExpressionToJs(e, ctx);
     });
     const defaultRhs = (op === '+=' || op === '-=') ? '1' : (op === '=' || op === '&=' ? '""' : '0');
@@ -1685,10 +1693,30 @@ function transpileStatementToJs(stmtRaw, lineIdx, indent, ctx) {
             const spec = parseArrayTargetSpec(rawTargets[i]);
             if (spec.hasExplicitBrackets) {
                 const jsArr = toJsArrName(spec.name, ctx);
-                const maxCode = (spec.bracketInside !== null && spec.bracketInside !== '')
-                    ? ('_rt.toInt(' + transpileExpressionToJs(spec.bracketInside, ctx) + ')')
-                    : 'Infinity';
-                arrSpecs.push('[' + jsArr + ', ' + maxCode + ']');
+                if (spec.bracketInside === null || spec.bracketInside === '') {
+                    arrSpecs.push('[' + jsArr + ', Infinity]');
+                } else {
+                    const dimInfo = parseBracketIndexExprList(spec.bracketInside);
+                    const dimExprs = dimInfo.exprs;
+                    if (dimExprs.length === 1) {
+                        const maxCode = dimExprs[0] !== ''
+                            ? ('Math.max(0, _rt.toInt(' + transpileExpressionToJs(dimExprs[0], ctx) + '))')
+                            : 'Infinity';
+                        arrSpecs.push('[' + jsArr + ', ' + maxCode + ']');
+                    } else {
+                        const maxCode = dimExprs[0] === ''
+                            ? 'Infinity'
+                            : ('Math.max(0, _rt.toInt(' + transpileExpressionToJs(dimExprs[0], ctx) + '))');
+                        const subDimCodes = [];
+                        for (let d = 1; d < dimExprs.length; d++) {
+                            if (dimExprs[d] === '') {
+                                throw new Error('in命令の多次元指定では第2次元以降の長さを省略できません: ' + rawTargets[i]);
+                            }
+                            subDimCodes.push('Math.max(0, _rt.toInt(' + transpileExpressionToJs(dimExprs[d], ctx) + '))');
+                        }
+                        arrSpecs.push('[' + jsArr + ', ' + maxCode + ', [' + subDimCodes.join(', ') + ']]');
+                    }
+                }
             } else {
                 const jsVar = toJsVarName(rawTargets[i], ctx);
                 varLines.push(indent + jsVar + ' = _rt.inVar(' + sepCode + ');');

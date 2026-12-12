@@ -208,8 +208,9 @@ function tryCompileBracketAssignmentOp(trimmed, lineNum) {
         : compileExpressionToAst(rhsRaw);
 
     if (insideBracket !== '') {
-        const indexExprs = splitTopLevelComma(insideBracket);
-        if (indexExprs.length === 1) {
+        const parsedIndices = parseBracketIndexExprList(insideBracket);
+        const indexExprs = parsedIndices.exprs;
+        if (indexExprs.length === 1 && !parsedIndices.isSemicolon) {
             return {
                 opType: 'BRACKET_ASSIGN_1',
                 lineNum: lineNum,
