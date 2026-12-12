@@ -38,6 +38,21 @@ function checkAbort() {
     }
 }
 
+function pushDeferredErrors(errs) {
+    if (!errs || errs.length === 0) return;
+    if (!Array.isArray(state.deferredErrors)) state.deferredErrors = [];
+    for (let i = 0; i < errs.length; i++) {
+        state.deferredErrors.push(errs[i]);
+    }
+}
+
+function drainDeferredErrors() {
+    if (!Array.isArray(state.deferredErrors) || state.deferredErrors.length === 0) return [];
+    const copy = state.deferredErrors.slice();
+    state.deferredErrors = [];
+    return copy;
+}
+
 function readFunctionPathLength(str) {
     if (!str || !isVarStartChar(str[0])) return 0;
     let i = 1;
@@ -661,7 +676,7 @@ function executeDueAfterTasksSync(dueTasks) {
                     task._compiledProg = compileProgramStructure(task.bodyLines, task.startLineOffset, false, task.namespace || '', '');
                 }
                 const prog = task._compiledProg;
-                if (prog.cfStructure.errors.length > 0) throw new Error(prog.cfStructure.errors[0]);
+                if (prog.cfStructure.errors.length > 0) pushDeferredErrors(prog.cfStructure.errors);
 
                 let lineIdx = 0;
                 let evalBranchFlag = false;
@@ -705,7 +720,7 @@ async function executeDueAfterTasksAsync(dueTasks) {
                     task._compiledProg = compileProgramStructure(task.bodyLines, task.startLineOffset, false, task.namespace || '', '');
                 }
                 const prog = task._compiledProg;
-                if (prog.cfStructure.errors.length > 0) throw new Error(prog.cfStructure.errors[0]);
+                if (prog.cfStructure.errors.length > 0) pushDeferredErrors(prog.cfStructure.errors);
 
                 let lineIdx = 0;
                 let evalBranchFlag = false;
@@ -1403,7 +1418,7 @@ function invokeUserDefinedFunction(funcDef, argResults) {
 
         const prog = comp.prog;
         if (prog.labelScan.errors.length > 0) throw new Error(prog.labelScan.errors[0]);
-        if (prog.cfStructure.errors.length > 0) throw new Error(prog.cfStructure.errors[0]);
+        if (prog.cfStructure.errors.length > 0) pushDeferredErrors(prog.cfStructure.errors);
 
         let lineIdx = 0;
         let evalBranchFlag = false;
@@ -1483,7 +1498,7 @@ async function invokeUserDefinedFunctionAsync(funcDef, argResults) {
 
         const prog = comp.prog;
         if (prog.labelScan.errors.length > 0) throw new Error(prog.labelScan.errors[0]);
-        if (prog.cfStructure.errors.length > 0) throw new Error(prog.cfStructure.errors[0]);
+        if (prog.cfStructure.errors.length > 0) pushDeferredErrors(prog.cfStructure.errors);
 
         let lineIdx = 0;
         let evalBranchFlag = false;
@@ -2385,6 +2400,7 @@ async function runMainCodeSessionAsync(options) {
             allErrors.push('[Line ' + (state.pc + 1) + '] 実行ステップ数が上限(100000回)を超えたため停止しました（無限ループの可能性があります）');
         }
 
+        allErrors = allErrors.concat(drainDeferredErrors());
         return { output: totalOutput, errors: allErrors };
     } finally {
         state.currentNamespace = savedNs;
@@ -2563,6 +2579,7 @@ async function executeCasicCodeAsync(rawCode, startLineOffset = 1, isSubOrCmd = 
             evalBranchFlag = stepRes.nextEvalBranch;
         }
 
+        allErrors = allErrors.concat(drainDeferredErrors());
         return { output: totalOutput, errors: allErrors, warnings: state.warnings.slice() };
     } finally {
         state.currentNamespace = savedNs;

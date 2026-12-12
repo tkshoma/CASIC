@@ -212,7 +212,8 @@ function buildControlFlowStructure(lines, startLineOffset = 1, registerFunctions
             const blk = {
                 type: 'fun',
                 startLine: idx,
-                endLine: lines.length - 1,
+                endLine: lines.length,
+                isUnclosed: false,
                 funcName: info.funcName,
                 funcNameLower: info.funcNameLower,
                 fullKey: fullKey,
@@ -228,7 +229,8 @@ function buildControlFlowStructure(lines, startLineOffset = 1, registerFunctions
             const blk = {
                 type: 'if',
                 startLine: idx,
-                endLine: lines.length - 1,
+                endLine: lines.length,
+                isUnclosed: false,
                 hasElse: false,
                 branches: [{
                     kind: 'if',
@@ -284,7 +286,8 @@ function buildControlFlowStructure(lines, startLineOffset = 1, registerFunctions
             const blk = {
                 type: bType,
                 startLine: idx,
-                endLine: lines.length - 1
+                endLine: lines.length,
+                isUnclosed: false
             };
             stack.push(blk);
             lineInfos[idx] = Object.assign({}, info, { block: blk });
@@ -298,6 +301,7 @@ function buildControlFlowStructure(lines, startLineOffset = 1, registerFunctions
                 lineInfos[idx] = { kind: 'end', block: null };
             } else {
                 top.endLine = idx;
+                top.isUnclosed = false;
                 if (top.type === 'fun' && registerFunctions) {
                     if (Object.prototype.hasOwnProperty.call(state.functions, top.fullKey)) {
                         const prev = state.functions[top.fullKey];
@@ -328,7 +332,30 @@ function buildControlFlowStructure(lines, startLineOffset = 1, registerFunctions
 
     while (stack.length > 0) {
         const unclosed = stack.pop();
+        unclosed.isUnclosed = true;
+        unclosed.endLine = lines.length;
         errors.push(fileLabel + (startLineOffset + unclosed.startLine) + '] ' + unclosed.type + ' に対応する end がありません');
+
+        if (unclosed.type === 'fun' && registerFunctions) {
+            if (Object.prototype.hasOwnProperty.call(state.functions, unclosed.fullKey)) {
+                const prev = state.functions[unclosed.fullKey];
+                const prevLoc = prev.sourceFilePath ? (' (' + prev.sourceFilePath + ')') : '';
+                errors.push(fileLabel + (startLineOffset + unclosed.startLine) + '] 同一フォルダ内で関数名 "' + unclosed.funcName + '" が重複しています' + prevLoc);
+            } else {
+                state.functions[unclosed.fullKey] = {
+                    name: unclosed.funcName,
+                    nameLower: unclosed.funcNameLower,
+                    fullKey: unclosed.fullKey,
+                    namespace: unclosed.namespace,
+                    sourceFilePath: sourceFilePath || '',
+                    params: unclosed.params,
+                    isSingleLine: false,
+                    inlineCode: '',
+                    bodyLines: lines.slice(unclosed.startLine + 1, lines.length),
+                    startLineOffset: startLineOffset + unclosed.startLine + 1
+                };
+            }
+        }
     }
 
     return {

@@ -1824,6 +1824,20 @@ function appendOutputAndErrors(output, errors, isReplace = false, currentLineDis
     syncPopupOutput();
 }
 
+function mergeUniqueErrors(listA, listB) {
+    const seen = new Set();
+    const out = [];
+    const combined = (listA || []).concat(listB || []);
+    for (let i = 0; i < combined.length; i++) {
+        const msg = combined[i];
+        if (!seen.has(msg)) {
+            seen.add(msg);
+            out.push(msg);
+        }
+    }
+    return out;
+}
+
 // プロジェクトツリー内の全 .casic ファイルからユーザー定義関数を収集・検証
 function syncMainFunctions() {
     if (typeof casicFs !== 'undefined') {
@@ -1868,14 +1882,10 @@ async function runMainAsync() {
         state.isAborting = false;
         state.isStepMode = false;
         const funcErrs = syncMainFunctions();
-        if (funcErrs.length > 0) {
-            appendOutputAndErrors('', funcErrs, false, 'Err', []);
-            return;
-        }
         state.execStartTime = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
         const entry = getEntryExecutionTarget(false);
         const res = await executeCasicCodeAsync(entry.content, 1, false);
-        appendOutputAndErrors(res.output, res.errors, false, 'All', res.warnings);
+        appendOutputAndErrors(res.output, mergeUniqueErrors(funcErrs, res.errors), false, 'All', res.warnings);
         if (typeof casicCanvas !== 'undefined') casicCanvas.flush();
     } catch (e) {
         appendCmdlineMessages(['実行エラー: ' + e.message], []);
@@ -1913,7 +1923,7 @@ async function stepMainAsync() {
             endLineIdx: lines.length - 1,
             maxSteps: 1
         });
-        appendOutputAndErrors(res.output, funcErrs.concat(res.errors), false, lineIdx + 1, state.warnings);
+        appendOutputAndErrors(res.output, mergeUniqueErrors(funcErrs, res.errors), false, lineIdx + 1, state.warnings);
         if (typeof casicCanvas !== 'undefined') casicCanvas.flush();
     } catch (e) {
         appendCmdlineMessages(['ステップ実行エラー: ' + e.message], []);
@@ -1952,7 +1962,7 @@ async function runClickedLineAsync(lineIdx) {
         const labelScan = buildLabelMap(lines, 1);
         const cfStructure = buildControlFlowStructure(lines, 1, false, activeTarget.namespace, activeTarget.path);
         const res = await executeLineWithControlFlowAsync(lineIdx, lines, 1, labelScan.labels, cfStructure, true, activeTarget.namespace);
-        const allErrors = funcErrs.concat(labelScan.errors, cfStructure.errors, res.errors);
+        const allErrors = mergeUniqueErrors(funcErrs, labelScan.errors.concat(cfStructure.errors, res.errors));
 
         if (res.nextLineIdx < lines.length && res.nextLineIdx !== lineIdx + 1) {
             state.pc = res.nextLineIdx;
@@ -1988,7 +1998,7 @@ async function runSubAsync(num) {
         if (!subEl) return;
         const code = subEl.value;
         const res = await executeCasicCodeAsync(code, 1, true);
-        appendOutputAndErrors(res.output, funcErrs.concat(res.errors), false, 'Sub' + num, res.warnings);
+        appendOutputAndErrors(res.output, mergeUniqueErrors(funcErrs, res.errors), false, 'Sub' + num, res.warnings);
         if (typeof casicCanvas !== 'undefined') casicCanvas.flush();
     } catch (e) {
         appendCmdlineMessages(['サブ実行エラー: ' + e.message], []);
@@ -2018,7 +2028,7 @@ async function executeCommandLineStringAsync(cmdText) {
         state.isStepMode = false;
         const funcErrs = syncMainFunctions();
         const res = await executeCasicCodeAsync(cmdText, 1, true);
-        appendOutputAndErrors(res.output, funcErrs.concat(res.errors), false, 'Cmd', res.warnings, trimmed);
+        appendOutputAndErrors(res.output, mergeUniqueErrors(funcErrs, res.errors), false, 'Cmd', res.warnings, trimmed);
         if (typeof casicCanvas !== 'undefined') casicCanvas.flush();
     } catch (e) {
         appendCmdlineMessages(['コマンドライン実行エラー: ' + e.message], []);
@@ -2108,6 +2118,7 @@ function resetEngine() {
     state.watchedVars = {};
     state.asyncTempVars = {};
     state.hasAsyncTempVars = false;
+    state.deferredErrors = [];
     state.inputPtr = 0;
     state.customInputText = null;
     state.isGameMode = false;

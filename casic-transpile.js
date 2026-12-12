@@ -2005,10 +2005,17 @@ function transpileBlockRangeToJs(lines, startIdx, endIdx, cfStructure, indent, c
 
             const subBody = transpileBlockRangeToJs(lines, idx + 1, blk.endLine - 1, cfStructure, indent + '    ', ctx, false);
             const labelPrefix = blk.jsLabel ? (blk.jsLabel + ': ') : '';
-            outLines.push(
-                indent + labelPrefix + 'for (let _iter_' + loopId + ' = 1, _max_' + loopId + ' = _rt.forCount(' + countExpr + '); _iter_' + loopId + ' <= _max_' + loopId + '; _iter_' + loopId + '++) {\n' +
-                varAssignLine + subBody + '\n' + indent + '}'
-            );
+            if (blk.isUnclosed) {
+                outLines.push(
+                    indent + labelPrefix + 'for (let _iter_' + loopId + ' = 1; _iter_' + loopId + ' <= 1 && _rt.forCount(' + countExpr + ') >= 1; _iter_' + loopId + '++) {\n' +
+                    varAssignLine + subBody + '\n' + indent + '}'
+                );
+            } else {
+                outLines.push(
+                    indent + labelPrefix + 'for (let _iter_' + loopId + ' = 1, _max_' + loopId + ' = _rt.forCount(' + countExpr + '); _iter_' + loopId + ' <= _max_' + loopId + '; _iter_' + loopId + '++) {\n' +
+                    varAssignLine + subBody + '\n' + indent + '}'
+                );
+            }
             idx = blk.endLine + 1;
             continue;
         }
@@ -2018,7 +2025,15 @@ function transpileBlockRangeToJs(lines, startIdx, endIdx, cfStructure, indent, c
             const condJs = transpileConditionToJs(info.condExpr, ctx, false);
             const subBody = transpileBlockRangeToJs(lines, idx + 1, blk.endLine - 1, cfStructure, indent + '    ', ctx, false);
             const labelPrefix = blk.jsLabel ? (blk.jsLabel + ': ') : '';
-            outLines.push(indent + labelPrefix + 'while (' + condJs + ') {\n' + subBody + '\n' + indent + '}');
+            if (blk.isUnclosed) {
+                const onceId = ctx.loopCounter++;
+                outLines.push(
+                    indent + labelPrefix + 'for (let _once_' + onceId + ' = 0; _once_' + onceId + ' < 1 && (' + condJs + '); _once_' + onceId + '++) {\n' +
+                    subBody + '\n' + indent + '}'
+                );
+            } else {
+                outLines.push(indent + labelPrefix + 'while (' + condJs + ') {\n' + subBody + '\n' + indent + '}');
+            }
             idx = blk.endLine + 1;
             continue;
         }
@@ -2256,12 +2271,15 @@ function transpileCasicToJs(includeRuntime, exportFormat) {
         cfStructure: null
     };
 
-    // パス1: 全 .casic ファイルの構文解析とシンボル事前収集（関数重複チェック含む）
+    // パス1: 全 .casic ファイルの構文解析とシンボル事前収集（未閉じブロックがあっても停止しない）
+    const cfWarnings = [];
     const parsedFiles = casicFiles.map(function(f) {
         const lines = stripZeroWidthChars(f.content).split('\r\n').join('\n').split('\n');
         const cf = buildControlFlowStructure(lines, 1, false, f.namespacePrefix || '', f.path);
         if (cf.errors.length > 0) {
-            throw new Error(cf.errors[0]);
+            for (let eIdx = 0; eIdx < cf.errors.length; eIdx++) {
+                cfWarnings.push(cf.errors[eIdx]);
+            }
         }
         return {
             file: f,
@@ -2332,6 +2350,10 @@ function transpileCasicToJs(includeRuntime, exportFormat) {
     sections.push('// Transpiled CASIC Code [' + modeComment + ' / ' + rtComment + ' / Entry: ' + entryFile.path + ']');
     sections.push('// ==========================================');
 
+    if (cfWarnings.length > 0) {
+        sections.push(cfWarnings.map(function(w) { return '// [警告] ' + w; }).join('\n'));
+    }
+
     if (declLines.length > 0) {
         sections.push(declLines.join('\n'));
     }
@@ -2369,7 +2391,8 @@ function transpileCasicToJs(includeRuntime, exportFormat) {
         needsGameRuntime: shouldIncludeGame,
         usesDynamicVar: ctx.usesDynamicVar,
         format: fmt,
-        zipEntries: zipAllEntries
+        zipEntries: zipAllEntries,
+        warnings: cfWarnings
     };
 }
 
@@ -2419,12 +2442,14 @@ function refreshTranspiledJsUI() {
         }
 
         if (statusEl) {
-            statusEl.style.color = '#4ec9b0';
+            const hasWarn = res.warnings && res.warnings.length > 0;
+            statusEl.style.color = hasWarn ? '#dcdcaa' : '#4ec9b0';
             const fmtBadge = fmt === 'zip'
                 ? ('ZIP (' + res.zipEntries.length + 'ファイル)')
                 : (fmt === 'html' ? 'HTML単体' : (res.needsGameRuntime ? 'フルJS' : '軽量JS'));
             const modeBadge = res.isAsyncMode ? '非同期(async)' : '同期(sync)';
-            statusEl.textContent = '✓ 変換完了 [' + fmtBadge + ' / ' + modeBadge + ' / ' + res.code.split('\n').length + '行]';
+            const warnNote = hasWarn ? (' / ⚠ ' + res.warnings.length + '件の未閉じ等あり') : '';
+            statusEl.textContent = '✓ 変換完了 [' + fmtBadge + ' / ' + modeBadge + ' / ' + res.code.split('\n').length + '行' + warnNote + ']';
         }
     } catch (e) {
         lastTranspileResult = null;
