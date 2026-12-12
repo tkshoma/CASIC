@@ -2159,6 +2159,37 @@ function transpileUserFunctionToJs(funInfo, bodyLines, parentCf, parentCtx) {
            '}';
 }
 
+function buildCasicSourceCommentBlock(parsedFiles) {
+    if (!parsedFiles || parsedFiles.length === 0) return '';
+
+    const ordered = parsedFiles.slice().sort(function(a, b) {
+        if (a.isEntry !== b.isEntry) return a.isEntry ? -1 : 1;
+        return a.file.path.localeCompare(b.file.path, 'ja');
+    });
+
+    const out = [
+        '// ==========================================',
+        ordered.length === 1
+            ? ('// CASIC Source Code (' + ordered[0].file.path + ')')
+            : '// CASIC Source Code',
+        '// =========================================='
+    ];
+
+    for (let i = 0; i < ordered.length; i++) {
+        const pf = ordered[i];
+        if (ordered.length > 1) {
+            if (i > 0) out.push('//');
+            out.push('// --- ' + pf.file.path + ' ---');
+        }
+        for (let l = 0; l < pf.lines.length; l++) {
+            const line = pf.lines[l];
+            out.push(line === '' ? '//' : ('// ' + line));
+        }
+    }
+
+    return out.join('\n');
+}
+
 function collectExportAssetsForTranspile(exportFormat) {
     const textsMap = {};
     const embeddedImages = {};
@@ -2227,7 +2258,7 @@ function collectExportAssetsForTranspile(exportFormat) {
     return { textsMap, embeddedAssets, fontFaces, zipEntries };
 }
 
-function transpileCasicToJs(includeRuntime, exportFormat) {
+function transpileCasicToJs(includeRuntime, exportFormat, includeSourceComment) {
     const fmt = exportFormat || 'js';
     const inputEl = document.getElementById('input-data');
 
@@ -2336,6 +2367,13 @@ function transpileCasicToJs(includeRuntime, exportFormat) {
     const exportBundle = collectExportAssetsForTranspile(fmt);
     const sections = [];
 
+    if (includeSourceComment) {
+        const srcBlock = buildCasicSourceCommentBlock(parsedFiles);
+        if (srcBlock !== '') {
+            sections.push(srcBlock);
+        }
+    }
+
     if (shouldIncludeRt) {
         const initIn = inputEl ? String(inputEl.value).split('\r\n').join('\n') : '';
         sections.push(buildStandaloneRuntimeJsCode(initIn, exportBundle.textsMap, shouldIncludeGame, ctx.usedBuiltins, {
@@ -2402,6 +2440,7 @@ function refreshTranspiledJsUI() {
     const outEl = document.getElementById('js-transpile-output');
     const chkRtEl = document.getElementById('js-include-runtime');
     const chkRtWrap = document.getElementById('js-include-runtime-wrap');
+    const chkSrcEl = document.getElementById('js-include-source');
     const dlBtn = document.getElementById('btn-download-transpiled');
     const statusEl = document.getElementById('js-transpile-status');
     if (!outEl) return;
@@ -2425,7 +2464,8 @@ function refreshTranspiledJsUI() {
         }
 
         const includeRuntime = chkRtEl ? chkRtEl.checked : true;
-        const res = transpileCasicToJs(includeRuntime, fmt);
+        const includeSource = chkSrcEl ? chkSrcEl.checked : false;
+        const res = transpileCasicToJs(includeRuntime, fmt, includeSource);
         lastTranspileResult = res;
 
         if (fmt === 'zip') {

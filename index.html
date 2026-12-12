@@ -267,6 +267,14 @@
                                 <input type="checkbox" id="js-include-runtime" checked onchange="refreshTranspiledJsUI()">
                                 ランタイムを含める
                             </label>
+                            <label id="js-include-runtime-wrap" style="font-size:12px; color:#ccc; display:inline-flex; align-items:center; gap:4px; cursor:pointer; user-select:none;">
+                                <input type="checkbox" id="js-include-runtime" checked onchange="refreshTranspiledJsUI()">
+                                ランタイムを含める
+                            </label>
+                            <label id="js-include-source-wrap" style="font-size:12px; color:#ccc; display:inline-flex; align-items:center; gap:4px; cursor:pointer; user-select:none;">
+                                <input type="checkbox" id="js-include-source" onchange="refreshTranspiledJsUI()">
+                                CASICコードをコメントで含める
+                            </label>
                             <span id="js-transpile-status" style="font-size:12px; color:#4ec9b0; font-weight:bold;"></span>
                             <button class="small-tool-btn" onclick="refreshTranspiledJsUI()">🔄 再変換</button>
                             <button class="small-tool-btn run-mini-btn" style="padding:4px 12px; font-size:12px;" onclick="copyTranspiledJs()">📋 コピー</button>
