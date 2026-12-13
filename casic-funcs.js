@@ -1,5 +1,5 @@
 // ==========================================
-// 組み込み関数 (1章〜11章: g_hit, time, var, g_image hd, 名前空間関数解決 対応)
+// 組み込み関数 (1章〜11章: bit, comb, next_comb, g_hit, time, var, g_image hd, 名前空間関数解決 対応)
 // ==========================================
 
 function formatCleanMathResult(val) {
@@ -408,6 +408,94 @@ function executeBinarySearchFunction(targetArr, x, opStr) {
 }
 
 // ==========================================
+// 3. ビット演算・組み合わせ列挙関数 (bit, comb, next_comb)
+// ==========================================
+
+function computeCombBigInt(n, k) {
+    if (n < 0 || k < 0 || k > n) return 0n;
+    const r = (k < n - k) ? k : (n - k);
+    if (r === 0) return 1n;
+    let res = 1n;
+    for (let i = 1; i <= r; i++) {
+        res = (res * BigInt(n - r + i)) / BigInt(i);
+    }
+    return res;
+}
+
+function executeBitFunction(args) {
+    if (args.length === 0) return "0";
+    if (args.length === 1) {
+        const v = args[0];
+        if (typeof v === 'number' && Number.isSafeInteger(v)) {
+            return v.toString(2);
+        }
+        return toCasicBig(v).toString(2);
+    }
+    const pos = Math.trunc(toCasicNum(args[1]));
+    if (pos < 1) return 0;
+    const v = args[0];
+    if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= 0x7fffffff && pos <= 31) {
+        return (v >>> (pos - 1)) & 1;
+    }
+    const b = toCasicBig(v);
+    return Number((b >> BigInt(pos - 1)) & 1n);
+}
+
+function executeCombFunction(args) {
+    if (args.length < 2) throw new Error('comb関数には2つまたは3つの引数が必要です');
+    const n1 = Math.trunc(toCasicNum(args[0]));
+    const n2 = Math.trunc(toCasicNum(args[1]));
+    const isBig = (getCasicNumRank(args[0]) === 2 || getCasicNumRank(args[1]) === 2 || (args.length >= 3 && getCasicNumRank(args[2]) === 2));
+
+    if (args.length === 2) {
+        const total = computeCombBigInt(n1, n2);
+        if (isBig) return total.toString() + 'n';
+        const numRes = Number(total);
+        return Number.isSafeInteger(numRes) ? numRes : total.toString();
+    }
+
+    if (n1 < 0 || n2 < 0 || n2 > n1) return isBig ? '0n' : 0;
+    let rank = toCasicBig(args[2]);
+    const total = computeCombBigInt(n1, n2);
+    if (rank < 1n || rank > total) return isBig ? '0n' : 0;
+    if (n2 === 0) return isBig ? '0n' : 0;
+
+    let ans = 0n;
+    let rem = n2;
+    for (let bit = n1 - 1; bit >= 0 && rem > 0; bit--) {
+        const cntZero = computeCombBigInt(bit, rem);
+        if (rank > cntZero) {
+            rank -= cntZero;
+            ans |= (1n << BigInt(bit));
+            rem--;
+        }
+    }
+
+    if (isBig) return ans.toString() + 'n';
+    const numRes = Number(ans);
+    return Number.isSafeInteger(numRes) ? numRes : ans.toString();
+}
+
+function executeNextCombFunction(args) {
+    if (args.length === 0) return 0;
+    const v = args[0];
+    const isBig = (getCasicNumRank(v) === 2);
+    if (!isBig && typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v < 0x40000000) {
+        const c = v & -v;
+        const r = v + c;
+        return r + ((((r ^ v) >>> 2) / c) | 0);
+    }
+    const b = toCasicBig(v);
+    if (b <= 0n) return isBig ? '0n' : 0;
+    const c = b & -b;
+    const r = b + c;
+    const res = (((r ^ b) >> 2n) / c) | r;
+    if (isBig) return res.toString() + 'n';
+    const numRes = Number(res);
+    return Number.isSafeInteger(numRes) ? numRes : res.toString();
+}
+
+// ==========================================
 // g_hit() 用 ピクセル単位不透明当たり判定エンジン
 // ==========================================
 
@@ -785,6 +873,15 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     }
 
     // 3. ビット演算の関数
+    if (funcNameLower === 'bit') {
+        return executeBitFunction(args);
+    }
+    if (funcNameLower === 'comb') {
+        return executeCombFunction(args);
+    }
+    if (funcNameLower === 'next_comb') {
+        return executeNextCombFunction(args);
+    }
     if (funcNameLower === 'band' || funcNameLower === 'bor' || funcNameLower === 'bxor') {
         if (args.length < 2) throw new Error(funcNameLower + '関数には2つの引数が必要です');
         const isBig = (getCasicNumRank(args[0]) === 2 || getCasicNumRank(args[1]) === 2);

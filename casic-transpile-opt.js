@@ -32,12 +32,14 @@ function getOrCreateVarEntry(map, key) {
         map[key] = {
             type: 'INT',      // 楽観的初期値（証拠が出たら ANY に単調降下）
             nonNeg: true,     // 楽観的初期値（証拠が出たら false に単調降下）
+            isPos: false,     // 1以上確定（ループ変数等）
             hasNumUse: false,
             hasStrUse: false,
             fromIn: false,
             hasNonIntWrite: false,
             hasIntWrite: false,
             hasNegWrite: false,
+            hasNonPosWrite: false,
             isLoopVar: false
         };
     }
@@ -102,16 +104,16 @@ function resolveOptFuncKey(rawCallKey, scopeCtx, optState) {
 
 function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedContext) {
     const s = cleanText(exprStr);
-    if (s === '') return { type: 'ANY', nonNeg: false, isTrueLit: false, isIntConst: false, intVal: null, identKey: null, arrElemKey: null };
+    if (s === '') return { type: 'ANY', nonNeg: false, isPos: false, isTrueLit: false, isIntConst: false, intVal: null, identKey: null, arrElemKey: null };
 
     let tokens;
     try {
         tokens = tokenizeExpressionForTranspile(s);
     } catch (e) {
-        return { type: 'ANY', nonNeg: false, isTrueLit: false, isIntConst: false, intVal: null, identKey: null, arrElemKey: null };
+        return { type: 'ANY', nonNeg: false, isPos: false, isTrueLit: false, isIntConst: false, intVal: null, identKey: null, arrElemKey: null };
     }
     if (tokens.length === 0) {
-        return { type: 'ANY', nonNeg: false, isTrueLit: false, isIntConst: false, intVal: null, identKey: null, arrElemKey: null };
+        return { type: 'ANY', nonNeg: false, isPos: false, isTrueLit: false, isIntConst: false, intVal: null, identKey: null, arrElemKey: null };
     }
 
     let pos = 0;
@@ -150,7 +152,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
             const right = parseXor();
             markNumUse(left);
             markNumUse(right);
-            left = { type: 'INT', nonNeg: true, isBool: true };
+            left = { type: 'INT', nonNeg: true, isPos: false, isBool: true };
         }
         return left;
     }
@@ -161,7 +163,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
             const right = parseAnd();
             markNumUse(left);
             markNumUse(right);
-            left = { type: 'INT', nonNeg: true, isBool: true };
+            left = { type: 'INT', nonNeg: true, isPos: false, isBool: true };
         }
         return left;
     }
@@ -172,7 +174,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
             const right = parseEq();
             markNumUse(left);
             markNumUse(right);
-            left = { type: 'INT', nonNeg: true, isBool: true };
+            left = { type: 'INT', nonNeg: true, isPos: false, isBool: true };
         }
         return left;
     }
@@ -193,7 +195,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                 } else if (right.type === 'INT' && !left.isStrLit) {
                     markNumUse(left);
                 }
-                left = { type: 'INT', nonNeg: true, isBool: true };
+                left = { type: 'INT', nonNeg: true, isPos: false, isBool: true };
             } else break;
         }
         return left;
@@ -213,7 +215,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                 hasRel = true;
             } else break;
         }
-        return hasRel ? { type: 'INT', nonNeg: true, isBool: true } : first;
+        return hasRel ? { type: 'INT', nonNeg: true, isPos: false, isBool: true } : first;
     }
 
     function parseShift() {
@@ -221,11 +223,13 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
         while (true) {
             const t = peek();
             if (t && t.type === 'OP' && (t.value === '<<' || t.value === '>>')) {
-                consume();
+                const op = consume().value;
                 const right = parseConcat();
                 markNumUse(left);
                 markNumUse(right);
-                left = { type: (left.type === 'INT' && right.type === 'INT') ? 'INT' : 'ANY', nonNeg: false };
+                const bothInt = (left.type === 'INT' && right.type === 'INT');
+                const nonNeg = Boolean(bothInt && ((op === '>>' && left.nonNeg) || (op === '<<' && left.nonNeg && right.isIntConst && right.intVal >= 0 && right.intVal <= 30)));
+                left = { type: bothInt ? 'INT' : 'ANY', nonNeg: nonNeg, isPos: false };
             } else break;
         }
         return left;
@@ -237,7 +241,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
             const right = parseAdd();
             markStrUse(left);
             markStrUse(right);
-            left = { type: 'ANY', nonNeg: false, isStrLit: true };
+            left = { type: 'ANY', nonNeg: false, isPos: false, isStrLit: true };
         }
         return left;
     }
@@ -252,10 +256,9 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                 markNumUse(left);
                 markNumUse(right);
                 const bothInt = (left.type === 'INT' && right.type === 'INT');
-                left = {
-                    type: bothInt ? 'INT' : 'ANY',
-                    nonNeg: Boolean(bothInt && op === '+' && left.nonNeg && right.nonNeg)
-                };
+                const nonNeg = Boolean(bothInt && op === '+' && left.nonNeg && right.nonNeg);
+                const isPos = Boolean(nonNeg && (left.isPos || right.isPos));
+                left = { type: bothInt ? 'INT' : 'ANY', nonNeg: nonNeg, isPos: isPos };
             } else break;
         }
         return left;
@@ -271,15 +274,19 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                 markNumUse(left);
                 markNumUse(right);
                 if (op === '/.') {
-                    left = { type: 'ANY', nonNeg: false };
+                    left = { type: 'ANY', nonNeg: false, isPos: false };
                 } else {
                     const bothInt = (left.type === 'INT' && right.type === 'INT');
                     let nonNeg = false;
+                    let isPos = false;
                     if (bothInt) {
                         if (op === '%') nonNeg = true;
-                        else if (left.nonNeg && right.nonNeg) nonNeg = true;
+                        else if (left.nonNeg && right.nonNeg) {
+                            nonNeg = true;
+                            if (op === '*' && left.isPos && right.isPos) isPos = true;
+                        }
                     }
-                    left = { type: bothInt ? 'INT' : 'ANY', nonNeg: nonNeg };
+                    left = { type: bothInt ? 'INT' : 'ANY', nonNeg: nonNeg, isPos: isPos };
                 }
             } else break;
         }
@@ -294,7 +301,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
             const right = parsePow();
             markNumUse(left);
             markNumUse(right);
-            return { type: 'ANY', nonNeg: false };
+            return { type: 'ANY', nonNeg: false, isPos: false };
         }
         return left;
     }
@@ -303,7 +310,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
         let node = parseUnary();
         while (matchPunc('{')) {
             if (matchPunc('}')) {
-                node = { type: 'ANY', nonNeg: false };
+                node = { type: 'ANY', nonNeg: false, isPos: false };
                 continue;
             }
             markStrUse(node);
@@ -324,7 +331,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                 }
             }
             matchPunc('}');
-            node = { type: 'ANY', nonNeg: false, isStrLit: hasColon };
+            node = { type: 'ANY', nonNeg: false, isPos: false, isStrLit: hasColon };
         }
         return node;
     }
@@ -335,12 +342,12 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
             const op = consume().value;
             const operand = parseUnary();
             markNumUse(operand);
-            if (op === '!') return { type: 'INT', nonNeg: true, isBool: true };
+            if (op === '!') return { type: 'INT', nonNeg: true, isPos: false, isBool: true };
             if (operand.isIntConst) {
                 const v = -operand.intVal;
-                return { type: 'INT', nonNeg: v >= 0, isIntConst: true, intVal: v };
+                return { type: 'INT', nonNeg: v >= 0, isPos: v >= 1, isIntConst: true, intVal: v };
             }
-            return { type: operand.type === 'INT' ? 'INT' : 'ANY', nonNeg: false };
+            return { type: operand.type === 'INT' ? 'INT' : 'ANY', nonNeg: false, isPos: false };
         }
         return parsePostfix();
     }
@@ -351,7 +358,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
             if (matchPunc('[')) {
                 const arrKey = node.identKey || null;
                 if (matchPunc(']')) {
-                    node = { type: 'ANY', nonNeg: false, isArrVal: true, arrKey: arrKey };
+                    node = { type: 'ANY', nonNeg: false, isPos: false, isArrVal: true, arrKey: arrKey };
                     continue;
                 }
                 if (!matchPunc(':')) {
@@ -362,7 +369,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                             markNumUse(parseOr());
                         }
                         matchPunc(']');
-                        node = { type: 'ANY', nonNeg: false, isArrVal: true };
+                        node = { type: 'ANY', nonNeg: false, isPos: false, isArrVal: true };
                         continue;
                     }
                     const indices = [first];
@@ -376,21 +383,21 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
 
                     const isDictTarget = arrKey && scopeCtx.knownDicts && scopeCtx.knownDicts.has(arrKey);
                     if (isDictTarget) {
-                        node = { type: 'ANY', nonNeg: false };
+                        node = { type: 'ANY', nonNeg: false, isPos: false };
                     } else {
                         for (let k = 0; k < indices.length; k++) markNumUse(indices[k]);
                         if (arrKey) {
                             const ae = resolveOptArrEntry(arrKey, scopeCtx, optState);
                             if (indices.length > 1) {
                                 if (ae) { ae.is1D = false; ae.elemType = 'ANY'; ae.elemNonNeg = false; }
-                                node = { type: 'ANY', nonNeg: false };
+                                node = { type: 'ANY', nonNeg: false, isPos: false };
                             } else {
                                 const elemT = (ae && ae.is1D) ? ae.elemType : 'ANY';
                                 const elemNN = Boolean(ae && ae.is1D && ae.elemType === 'INT' && ae.elemNonNeg);
-                                node = { type: elemT, nonNeg: elemNN, arrElemKey: arrKey };
+                                node = { type: elemT, nonNeg: elemNN, isPos: false, arrElemKey: arrKey };
                             }
                         } else {
-                            node = { type: 'ANY', nonNeg: false };
+                            node = { type: 'ANY', nonNeg: false, isPos: false };
                         }
                     }
                     continue;
@@ -399,13 +406,13 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                         markNumUse(parseOr());
                     }
                     matchPunc(']');
-                    node = { type: 'ANY', nonNeg: false, isArrVal: true };
+                    node = { type: 'ANY', nonNeg: false, isPos: false, isArrVal: true };
                     continue;
                 }
             }
             if (matchPunc('{')) {
                 if (matchPunc('}')) {
-                    node = { type: 'ANY', nonNeg: false };
+                    node = { type: 'ANY', nonNeg: false, isPos: false };
                     continue;
                 }
                 markStrUse(node);
@@ -418,7 +425,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                     markNumUse(parseOr());
                 }
                 matchPunc('}');
-                node = { type: 'ANY', nonNeg: false };
+                node = { type: 'ANY', nonNeg: false, isPos: false };
                 continue;
             }
             break;
@@ -428,10 +435,10 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
 
     function parsePrimary() {
         const t = peek();
-        if (!t) return { type: 'ANY', nonNeg: false };
+        if (!t) return { type: 'ANY', nonNeg: false, isPos: false };
 
         if (matchPunc('(')) {
-            if (matchPunc(')')) return { type: 'ANY', nonNeg: false };
+            if (matchPunc(')')) return { type: 'ANY', nonNeg: false, isPos: false };
             const inner = parseOr();
             matchPunc(')');
             return inner;
@@ -461,23 +468,23 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                     }
                 }
             }
-            return { type: 'ANY', nonNeg: false, isArrLit: true, arrLitIs1D: is1D, arrLitAllInt: allInt, arrLitAllNonNeg: allNonNeg };
+            return { type: 'ANY', nonNeg: false, isPos: false, isArrLit: true, arrLitIs1D: is1D, arrLitAllInt: allInt, arrLitAllNonNeg: allNonNeg };
         }
         if (t.type === 'JSON_LITERAL') {
             consume();
-            return { type: 'ANY', nonNeg: false };
+            return { type: 'ANY', nonNeg: false, isPos: false };
         }
         if (t.type === 'STRING') {
             consume();
-            return { type: 'ANY', nonNeg: false, isStrLit: true };
+            return { type: 'ANY', nonNeg: false, isPos: false, isStrLit: true };
         }
         if (t.type === 'NUMBER') {
             consume();
             if (isCanonicalSafeIntLiteral(t.value)) {
                 const numV = Number(t.value);
-                return { type: 'INT', nonNeg: numV >= 0, isIntConst: true, intVal: numV };
+                return { type: 'INT', nonNeg: numV >= 0, isPos: numV >= 1, isIntConst: true, intVal: numV };
             }
-            return { type: 'ANY', nonNeg: false };
+            return { type: 'ANY', nonNeg: false, isPos: false };
         }
         if (t.type === 'IDENT') {
             consume();
@@ -493,43 +500,62 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
 
                 if (normFn === 'var') {
                     optState.enabled = false;
-                    return { type: 'ANY', nonNeg: false };
+                    return { type: 'ANY', nonNeg: false, isPos: false };
+                }
+
+                // 新規ビット演算系組み込み関数の型推論
+                if (normFn === 'bit') {
+                    for (let a = 0; a < args.length; a++) markNumUse(args[a]);
+                    if (args.length <= 1) {
+                        return { type: 'ANY', nonNeg: false, isPos: false, isStrLit: true };
+                    }
+                    return { type: 'INT', nonNeg: true, isPos: false };
+                }
+                if (normFn === 'comb') {
+                    for (let a = 0; a < args.length; a++) markNumUse(args[a]);
+                    const allInt = args.length >= 2 && args.every(function(a) { return a.type === 'INT'; });
+                    return { type: allInt ? 'INT' : 'ANY', nonNeg: allInt, isPos: false };
+                }
+                if (normFn === 'next_comb') {
+                    if (args.length >= 1) markNumUse(args[0]);
+                    const ok = args.length >= 1 && args[0].type === 'INT';
+                    return { type: ok ? 'INT' : 'ANY', nonNeg: ok, isPos: false };
                 }
 
                 if (OPT_STRING_ONLY_FUNCS.has(normFn)) {
                     for (let a = 0; a < args.length; a++) markStrUse(args[a]);
-                    return { type: 'ANY', nonNeg: false };
+                    return { type: 'ANY', nonNeg: false, isPos: false };
                 }
                 if (normFn === 'len') {
                     if (args.length === 1 && !args[0].isArrVal) markStrUse(args[0]);
-                    return { type: 'INT', nonNeg: true };
+                    return { type: 'INT', nonNeg: true, isPos: false };
                 }
                 if (normFn === 'ord') {
                     if (args.length >= 1) markStrUse(args[0]);
-                    return { type: 'INT', nonNeg: true };
+                    return { type: 'INT', nonNeg: true, isPos: false };
                 }
                 if (normFn === 'find') {
                     if (args.length >= 1 && !args[0].isArrVal) markStrUse(args[0]);
-                    return { type: 'INT', nonNeg: true };
+                    return { type: 'INT', nonNeg: true, isPos: false };
                 }
                 if (normFn === 'bs') {
                     if (args.length >= 2) markNumUse(args[1]);
-                    return { type: 'INT', nonNeg: true };
+                    return { type: 'INT', nonNeg: true, isPos: false };
                 }
                 if (OPT_INT_RETURN_FUNCS.has(normFn)) {
                     if (normFn === 'not' && args.length >= 1) markNumUse(args[0]);
-                    return { type: 'INT', nonNeg: true };
+                    return { type: 'INT', nonNeg: true, isPos: false };
                 }
                 if (normFn === 'num') {
                     if (args.length >= 1) markNumUse(args[0]);
-                    return { type: 'ANY', nonNeg: false };
+                    return { type: 'ANY', nonNeg: false, isPos: false };
                 }
                 if (normFn === 'round' || normFn === 'floor' || normFn === 'ceil' || normFn === 'trunc') {
                     if (args.length >= 1) markNumUse(args[0]);
                     if (args.length === 1 || (args.length >= 2 && args[1].isIntConst && args[1].intVal >= 0)) {
-                        return { type: 'INT', nonNeg: Boolean(args[0] && args[0].nonNeg) };
+                        return { type: 'INT', nonNeg: Boolean(args[0] && args[0].nonNeg), isPos: false };
                     }
-                    return { type: 'ANY', nonNeg: false };
+                    return { type: 'ANY', nonNeg: false, isPos: false };
                 }
                 if (OPT_INT_IF_INT_ARGS_FUNCS.has(normFn)) {
                     for (let a = 0; a < args.length; a++) markNumUse(args[a]);
@@ -538,35 +564,42 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                         if (ae) ae.hasNumUse = true;
                         const ok = Boolean(ae && ae.is1D && ae.elemType === 'INT');
                         const nn = normFn === 'abs' || Boolean(ok && ae.elemNonNeg);
-                        return { type: ok ? 'INT' : 'ANY', nonNeg: nn };
+                        return { type: ok ? 'INT' : 'ANY', nonNeg: nn, isPos: false };
                     }
                     const allInt = args.length > 0 && args.every(function(a) { return a.type === 'INT'; });
-                    const allNonNeg = normFn === 'abs' || (allInt && (normFn === 'min' || normFn === 'max' || normFn === 'sum' || normFn === 'clamp') && args.every(function(a) { return a.nonNeg; }));
-                    return { type: allInt ? 'INT' : 'ANY', nonNeg: allNonNeg };
+                    let nn = false;
+                    if (allInt) {
+                        if (normFn === 'abs') nn = true;
+                        else if (normFn === 'band') nn = args.some(function(a) { return a.nonNeg; });
+                        else if (normFn === 'bnot') nn = false;
+                        else nn = args.every(function(a) { return a.nonNeg; });
+                    }
+                    return { type: allInt ? 'INT' : 'ANY', nonNeg: nn, isPos: false };
                 }
                 if (normFn === 'if') {
                     if (args.length >= 1) markNumUse(args[0]);
                     const ok = args.length >= 3 && args[1].type === 'INT' && args[2].type === 'INT';
-                    return { type: ok ? 'INT' : 'ANY', nonNeg: Boolean(ok && args[1].nonNeg && args[2].nonNeg) };
+                    return { type: ok ? 'INT' : 'ANY', nonNeg: Boolean(ok && args[1].nonNeg && args[2].nonNeg), isPos: Boolean(ok && args[1].isPos && args[2].isPos) };
                 }
                 if (normFn === 'rand') {
-                    if (args.length === 0) return { type: 'INT', nonNeg: true };
+                    if (args.length === 0) return { type: 'INT', nonNeg: true, isPos: false };
                     if (args.length === 1 && !args[0].isArrVal && !args[0].isArrLit) {
                         markNumUse(args[0]);
-                        return { type: 'INT', nonNeg: true };
+                        return { type: 'INT', nonNeg: true, isPos: false };
                     }
                     if (args.length >= 2) {
                         markNumUse(args[0]);
                         markNumUse(args[1]);
-                        return { type: 'INT', nonNeg: Boolean(args[0].nonNeg && args[1].nonNeg) };
+                        return { type: 'INT', nonNeg: Boolean(args[0].nonNeg && args[1].nonNeg), isPos: Boolean(args[0].isPos && args[1].isPos) };
                     }
-                    return { type: 'ANY', nonNeg: false };
+                    return { type: 'ANY', nonNeg: false, isPos: false };
                 }
                 if (normFn === 'grid') {
                     for (let a = 1; a < args.length; a++) markNumUse(args[a]);
                     return {
                         type: 'ANY',
                         nonNeg: false,
+                        isPos: false,
                         isGridCall: true,
                         gridDims: Math.max(0, args.length - 1),
                         gridFillInt: Boolean(args.length >= 1 && args[0].type === 'INT'),
@@ -574,7 +607,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                     };
                 }
                 if (normFn === 'flat') {
-                    return { type: 'ANY', nonNeg: false, isArrLit: true, arrLitIs1D: true, arrLitAllInt: false, arrLitAllNonNeg: false };
+                    return { type: 'ANY', nonNeg: false, isPos: false, isArrLit: true, arrLitIs1D: true, arrLitAllInt: false, arrLitAllNonNeg: false };
                 }
 
                 // ユーザー定義関数呼び出し
@@ -588,35 +621,36 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                         if (recordUsage) {
                             fm.callCount++;
                             for (let p = 0; p < fm.params.length; p++) {
-                                const argRes = p < args.length ? args[p] : { type: 'ANY', nonNeg: false };
+                                const argRes = p < args.length ? args[p] : { type: 'ANY', nonNeg: false, isPos: false };
                                 if (argRes.type !== 'INT') fm.paramHasNonIntCall[p] = true;
                                 if (!argRes.nonNeg) fm.paramHasNegCall[p] = true;
+                                if (!argRes.isPos) fm.paramHasNonPosCall[p] = true;
                             }
                         }
-                        return { type: fm.retType || 'ANY', nonNeg: Boolean(fm.retNonNeg) };
+                        return { type: fm.retType || 'ANY', nonNeg: Boolean(fm.retNonNeg), isPos: false };
                     }
                 }
 
-                return { type: 'ANY', nonNeg: false };
+                return { type: 'ANY', nonNeg: false, isPos: false };
             }
 
-            if (key === 'true') return { type: 'INT', nonNeg: true, isIntConst: true, intVal: 1, isTrueLit: true };
-            if (key === 'false') return { type: 'INT', nonNeg: true, isIntConst: true, intVal: 0 };
+            if (key === 'true') return { type: 'INT', nonNeg: true, isPos: true, isIntConst: true, intVal: 1, isTrueLit: true };
+            if (key === 'false') return { type: 'INT', nonNeg: true, isPos: false, isIntConst: true, intVal: 0 };
 
             const nextT = peek();
             if (nextT && nextT.type === 'PUNC' && nextT.value === '[') {
-                return { type: 'ANY', nonNeg: false, identKey: key };
+                return { type: 'ANY', nonNeg: false, isPos: false, identKey: key };
             }
 
             const ve = resolveOptVarEntry(key, scopeCtx, optState);
             if (ve) {
-                return { type: ve.type, nonNeg: ve.nonNeg, identKey: key };
+                return { type: ve.type, nonNeg: ve.nonNeg, isPos: ve.isPos, identKey: key };
             }
-            return { type: 'ANY', nonNeg: false, identKey: key };
+            return { type: 'ANY', nonNeg: false, isPos: false, identKey: key };
         }
 
         consume();
-        return { type: 'ANY', nonNeg: false };
+        return { type: 'ANY', nonNeg: false, isPos: false };
     }
 
     const res = parseOr();
@@ -699,6 +733,7 @@ function collectFunctionDefsForOpt(parsedFiles, optState) {
                     localArrs: Object.create(null),
                     paramHasNonIntCall: normParams.map(function() { return false; }),
                     paramHasNegCall: normParams.map(function() { return false; }),
+                    paramHasNonPosCall: normParams.map(function() { return false; }),
                     paramTypes: normParams.map(function() { return 'INT'; }),
                     paramNonNeg: normParams.map(function() { return true; }),
                     retHasNonInt: false,
@@ -784,7 +819,7 @@ function scanStmtForOpt(stmtRaw, scopeCtx, optState, recordUsage) {
                     if (inside === '') {
                         if (op === '=') {
                             if (rhsRaw === '') {
-                                // 空配列初期化は型・非負性を壊さない
+                                // 空配列初期化
                             } else if (rhsRes.isGridCall) {
                                 if (rhsRes.gridDims !== 1) { ae.is1D = false; ae.hasNonIntWrite = true; ae.hasNegWrite = true; }
                                 else if (rhsRes.gridFillInt) { ae.hasIntWrite = true; if (!rhsRes.gridFillNonNeg) ae.hasNegWrite = true; }
@@ -842,13 +877,9 @@ function scanStmtForOpt(stmtRaw, scopeCtx, optState, recordUsage) {
                                 if (rhsRaw === '' || rhsRes.type === 'INT') ae.hasIntWrite = true;
                                 else ae.hasNonIntWrite = true;
                                 ae.hasNumUse = true;
-                                if (op === '-=') {
-                                    ae.hasNegWrite = true;
-                                } else if (op === '%=') {
-                                    // 剰余の結果は常に非負
-                                } else if (rhsRaw !== '' && !rhsRes.nonNeg) {
-                                    ae.hasNegWrite = true;
-                                }
+                                if (op === '-=') ae.hasNegWrite = true;
+                                else if (op === '%=') { /* 剰余は非負 */ }
+                                else if (rhsRaw !== '' && !rhsRes.nonNeg) ae.hasNegWrite = true;
                             }
                         }
                     }
@@ -870,26 +901,26 @@ function scanStmtForOpt(stmtRaw, scopeCtx, optState, recordUsage) {
                     if (op === '&=' || op === '/.=') {
                         ve.hasNonIntWrite = true;
                         ve.hasNegWrite = true;
+                        ve.hasNonPosWrite = true;
                         if (op === '&=') ve.hasStrUse = true;
                     } else if (op === '=') {
                         if (rhsRaw === '' || rhsRes.type !== 'INT') {
                             ve.hasNonIntWrite = true;
                             ve.hasNegWrite = true;
+                            ve.hasNonPosWrite = true;
                         } else {
                             ve.hasIntWrite = true;
                             if (!rhsRes.nonNeg) ve.hasNegWrite = true;
+                            if (!rhsRes.isPos) ve.hasNonPosWrite = true;
                         }
                     } else {
                         if (rhsRaw === '' || rhsRes.type === 'INT') ve.hasIntWrite = true;
                         else ve.hasNonIntWrite = true;
                         ve.hasNumUse = true;
-                        if (op === '-=') {
-                            ve.hasNegWrite = true;
-                        } else if (op === '%=') {
-                            // 剰余の結果は常に非負
-                        } else if (rhsRaw !== '' && !rhsRes.nonNeg) {
-                            ve.hasNegWrite = true;
-                        }
+                        ve.hasNonPosWrite = true;
+                        if (op === '-=') ve.hasNegWrite = true;
+                        else if (op === '%=') { /* 剰余は非負 */ }
+                        else if (rhsRaw !== '' && !rhsRes.nonNeg) ve.hasNegWrite = true;
                     }
                 }
                 return;
@@ -1022,6 +1053,7 @@ function scanStmtForOpt(stmtRaw, scopeCtx, optState, recordUsage) {
                 const ve = resolveOptVarEntry(targets[t], scopeCtx, optState);
                 if (ve) {
                     ve.hasNegWrite = true;
+                    ve.hasNonPosWrite = true;
                     if (hasCustomSep) ve.hasNonIntWrite = true;
                     else ve.fromIn = true;
                 }
@@ -1035,7 +1067,7 @@ function scanStmtForOpt(stmtRaw, scopeCtx, optState, recordUsage) {
         const args = splitCommandTargetArgs(parsed.targetStr);
         if (args.length >= 1) {
             const ve = resolveOptVarEntry(args[0], scopeCtx, optState);
-            if (ve) { ve.hasNonIntWrite = true; ve.hasNegWrite = true; ve.hasStrUse = true; }
+            if (ve) { ve.hasNonIntWrite = true; ve.hasNegWrite = true; ve.hasNonPosWrite = true; ve.hasStrUse = true; }
         }
         return;
     }
@@ -1050,7 +1082,7 @@ function scanStmtForOpt(stmtRaw, scopeCtx, optState, recordUsage) {
                 if (ae && cmdLower === 'dsort') ae.hasStrUse = true;
             } else {
                 const ve = resolveOptVarEntry(rawA, scopeCtx, optState);
-                if (ve) { ve.hasNonIntWrite = true; ve.hasNegWrite = true; ve.hasStrUse = true; }
+                if (ve) { ve.hasNonIntWrite = true; ve.hasNegWrite = true; ve.hasNonPosWrite = true; ve.hasStrUse = true; }
             }
         }
         return;
@@ -1116,7 +1148,7 @@ function scanStmtForOpt(stmtRaw, scopeCtx, optState, recordUsage) {
                 else { ae.hasIntWrite = true; if (!valRes.nonNeg) ae.hasNegWrite = true; }
             } else {
                 const ve = resolveOptVarEntry(spec.name, scopeCtx, optState);
-                if (ve) { ve.hasNonIntWrite = true; ve.hasNegWrite = true; ve.hasStrUse = true; }
+                if (ve) { ve.hasNonIntWrite = true; ve.hasNegWrite = true; ve.hasNonPosWrite = true; ve.hasStrUse = true; }
             }
         }
         return;
@@ -1298,6 +1330,7 @@ function finalizeOptTypesStep(optState, ctx) {
             const ve = vMap[k];
             let nextType = 'ANY';
             let nextNonNeg = false;
+            let nextIsPos = false;
 
             if (optState.enabled && !ctx.usesDynamicVar && ve.type === 'INT') {
                 const isGameSys = ctx.needsGameRuntime && GAME_SYS_VARS.has(k);
@@ -1307,22 +1340,26 @@ function finalizeOptTypesStep(optState, ctx) {
                         if (fnMeta.callCount > 0 && !fnMeta.paramHasNonIntCall[pIdx]) {
                             nextType = 'INT';
                             nextNonNeg = Boolean(ve.nonNeg && !fnMeta.paramHasNegCall[pIdx] && !ve.hasNegWrite);
+                            nextIsPos = Boolean(nextNonNeg && !fnMeta.paramHasNonPosCall[pIdx] && !ve.hasNonPosWrite);
                         }
                     } else if (ve.fromIn) {
                         if (ve.hasNumUse) {
                             nextType = 'INT';
                             nextNonNeg = false;
+                            nextIsPos = false;
                         }
                     } else if (ve.hasIntWrite || ve.isLoopVar) {
                         nextType = 'INT';
                         nextNonNeg = Boolean(ve.nonNeg && !ve.hasNegWrite);
+                        nextIsPos = Boolean(nextNonNeg && ve.isLoopVar && !ve.hasNonPosWrite);
                     }
                 }
             }
 
-            if (ve.type !== nextType || ve.nonNeg !== nextNonNeg) {
+            if (ve.type !== nextType || ve.nonNeg !== nextNonNeg || ve.isPos !== nextIsPos) {
                 ve.type = nextType;
                 ve.nonNeg = nextNonNeg;
+                ve.isPos = nextIsPos;
                 changed = true;
             }
         }
@@ -1398,6 +1435,7 @@ function analyzeProgramForOptimization(parsedFiles, ctx) {
             v.hasNonIntWrite = false;
             v.hasIntWrite = false;
             v.hasNegWrite = false;
+            v.hasNonPosWrite = false;
             v.isLoopVar = false;
         }
         const gaKeys = Object.keys(optState.globalArrs);
@@ -1417,6 +1455,7 @@ function analyzeProgramForOptimization(parsedFiles, ctx) {
             fm.returnCount = 0;
             fm.paramHasNonIntCall = fm.params.map(function() { return false; });
             fm.paramHasNegCall = fm.params.map(function() { return false; });
+            fm.paramHasNonPosCall = fm.params.map(function() { return false; });
             fm.retHasNonInt = false;
             fm.retHasInt = false;
             fm.retHasNeg = false;
@@ -1429,6 +1468,7 @@ function analyzeProgramForOptimization(parsedFiles, ctx) {
                 lv.hasNonIntWrite = false;
                 lv.hasIntWrite = false;
                 lv.hasNegWrite = false;
+                lv.hasNonPosWrite = false;
                 lv.isLoopVar = false;
             }
         }
@@ -1482,7 +1522,7 @@ function analyzeProgramForOptimization(parsedFiles, ctx) {
 }
 
 // ==========================================
-// 3. 関数内ローカル化安全判定 & 型参照・最適化コード生成ヘルパー
+// 3. 関数内ローカル化安全判定 & 型参照・ビット演算インライン展開ヘルパー
 // ==========================================
 
 function exprContainsIdentKey(exprStr, targetKey) {
@@ -1501,8 +1541,6 @@ function exprContainsIdentKey(exprStr, targetKey) {
     return false;
 }
 
-// 単一関数内でのみ参照されるグローバル変数について、前回呼び出しの値を参照せず
-// 必ず先頭で無条件代入される場合に限り関数内 let 宣言へ閉じ込めてよいと判定する
 function isVarAlwaysDefBeforeUseInFunc(fm, targetKey) {
     if (!fm) return false;
     const key = normalizeCasicIdent(targetKey);
@@ -1518,9 +1556,8 @@ function isVarAlwaysDefBeforeUseInFunc(fm, targetKey) {
             }
             return false;
         }
-        if (info.kind !== 'normal') {
-            return false;
-        }
+        if (info.kind !== 'normal') return false;
+
         const stmts = splitStatementsByColon(lines[idx]);
         for (let s = 0; s < stmts.length; s++) {
             const st = cleanText(stmts[s]);
@@ -1538,9 +1575,7 @@ function isVarAlwaysDefBeforeUseInFunc(fm, targetKey) {
                     return !exprContainsIdentKey(rhs, key);
                 }
             }
-            if (exprContainsIdentKey(st, key)) {
-                return false;
-            }
+            if (exprContainsIdentKey(st, key)) return false;
         }
     }
     return false;
@@ -1584,6 +1619,25 @@ function isOptVarNonNeg(rawKey, ctx) {
     return Boolean(ve && ve.nonNeg);
 }
 
+function isOptVarPos(rawKey, ctx) {
+    if (!ctx || !ctx.opt || !ctx.opt.enabled || ctx.usesDynamicVar) return false;
+    const key = normalizeCasicIdent(rawKey);
+    if (ctx.inlineParamMap && Object.prototype.hasOwnProperty.call(ctx.inlineParamMap, key)) {
+        return Boolean(ctx.inlineParamMap[key].isPos);
+    }
+    if (ctx.inlineLocalMeta && Object.prototype.hasOwnProperty.call(ctx.inlineLocalMeta, key)) {
+        return Boolean(ctx.inlineLocalMeta[key].isPos);
+    }
+    if (ctx.inFunction && ctx.fnMeta) {
+        if (key.startsWith('_') || (ctx.paramSet && ctx.paramSet.has(key))) {
+            const ve = ctx.fnMeta.localVars[key];
+            return Boolean(ve && ve.isPos);
+        }
+    }
+    const ve = ctx.opt.globalVars[key];
+    return Boolean(ve && ve.isPos);
+}
+
 function getOptArrInfo(rawKey, ctx) {
     if (!ctx || !ctx.opt || !ctx.opt.enabled || ctx.usesDynamicVar) {
         return { is1D: false, elemType: 'ANY', elemNonNeg: false };
@@ -1597,7 +1651,6 @@ function getOptArrInfo(rawKey, ctx) {
 }
 
 function emitInlineModExpr(lhsCode, lhsNonNeg, rhsNode) {
-    // 被除数が非負確定なら、素の % で数学的剰余と一致する
     if (lhsNonNeg) {
         return '(' + lhsCode + ' % ' + rhsNode.code + ')';
     }
@@ -1611,16 +1664,151 @@ function emitInlineModExpr(lhsCode, lhsNonNeg, rhsNode) {
     return '((_m) => (((' + lhsCode + ' % _m) + _m) % _m))(' + rhsNode.code + ')';
 }
 
+function emitOptShiftOp(left, right, op) {
+    const pure = Boolean((left.isSimplePure || left.isPureExpr) && (right.isSimplePure || right.isPureExpr));
+    if (left.isInt && right.isInt) {
+        const nonNeg = Boolean((op === '>>' && left.nonNeg) || (op === '<<' && left.nonNeg && right.isIntConst && right.intVal >= 0 && right.intVal <= 30));
+        return {
+            code: '(' + left.code + ' ' + op + ' ' + right.code + ')',
+            isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
+            isInt: true, nonNeg: nonNeg, isPureExpr: pure
+        };
+    }
+    return {
+        code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')',
+        isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
+        isInt: false, nonNeg: false, isPureExpr: false
+    };
+}
+
+function emitOptBitwiseFunc(normFn, argNodes) {
+    if (normFn === 'band' && argNodes.length === 2 && argNodes[0].isInt && argNodes[1].isInt) {
+        return {
+            code: '(' + argNodes[0].code + ' & ' + argNodes[1].code + ')',
+            isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
+            isInt: true, nonNeg: Boolean(argNodes[0].nonNeg || argNodes[1].nonNeg),
+            isPureExpr: Boolean((argNodes[0].isSimplePure || argNodes[0].isPureExpr) && (argNodes[1].isSimplePure || argNodes[1].isPureExpr))
+        };
+    }
+    if (normFn === 'bor' && argNodes.length === 2 && argNodes[0].isInt && argNodes[1].isInt) {
+        return {
+            code: '(' + argNodes[0].code + ' | ' + argNodes[1].code + ')',
+            isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
+            isInt: true, nonNeg: Boolean(argNodes[0].nonNeg && argNodes[1].nonNeg),
+            isPureExpr: Boolean((argNodes[0].isSimplePure || argNodes[0].isPureExpr) && (argNodes[1].isSimplePure || argNodes[1].isPureExpr))
+        };
+    }
+    if (normFn === 'bxor' && argNodes.length === 2 && argNodes[0].isInt && argNodes[1].isInt) {
+        return {
+            code: '(' + argNodes[0].code + ' ^ ' + argNodes[1].code + ')',
+            isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
+            isInt: true, nonNeg: Boolean(argNodes[0].nonNeg && argNodes[1].nonNeg),
+            isPureExpr: Boolean((argNodes[0].isSimplePure || argNodes[0].isPureExpr) && (argNodes[1].isSimplePure || argNodes[1].isPureExpr))
+        };
+    }
+    if (normFn === 'bnot' && argNodes.length === 1 && argNodes[0].isInt) {
+        return {
+            code: '(~(' + argNodes[0].code + '))',
+            isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
+            isInt: true, nonNeg: false,
+            isPureExpr: Boolean(argNodes[0].isSimplePure || argNodes[0].isPureExpr)
+        };
+    }
+    if (normFn === 'bit') {
+        if (argNodes.length === 1 && argNodes[0].isInt) {
+            return {
+                code: '(' + argNodes[0].code + ').toString(2)',
+                isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
+                isInt: false, nonNeg: false,
+                isPureExpr: Boolean(argNodes[0].isSimplePure || argNodes[0].isPureExpr)
+            };
+        }
+        if (argNodes.length === 2 && argNodes[0].isInt && argNodes[1].isInt) {
+            const n1 = argNodes[0];
+            const n2 = argNodes[1];
+            const pure = Boolean((n1.isSimplePure || n1.isPureExpr) && (n2.isSimplePure || n2.isPureExpr));
+            if (n2.isIntConst) {
+                if (n2.intVal < 1) {
+                    return { code: '0', isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isIntConst: true, intVal: 0, isSimplePure: true, isPureExpr: true };
+                }
+                if (n2.intVal === 1) {
+                    return { code: '(' + n1.code + ' & 1)', isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isPureExpr: pure };
+                }
+                if (n2.intVal <= 31) {
+                    return { code: '((' + n1.code + ' >> ' + (n2.intVal - 1) + ') & 1)', isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isPureExpr: pure };
+                }
+                return null; // 32桁目以上は BigInt 対応の _rt.f_bit へ
+            }
+            if (n2.isPos) {
+                return {
+                    code: '((' + n1.code + ' >> (' + n2.code + ' - 1)) & 1)',
+                    isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true,
+                    isInt: true, nonNeg: true, isPureExpr: pure
+                };
+            }
+            if (n2.isSimplePure) {
+                return {
+                    code: '(' + n2.code + ' >= 1 ? ((' + n1.code + ' >> (' + n2.code + ' - 1)) & 1) : 0)',
+                    isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true,
+                    isInt: true, nonNeg: true, isPureExpr: pure
+                };
+            }
+        }
+    }
+    if (normFn === 'comb' && argNodes.length === 3 && argNodes[0].isInt && argNodes[1].isInt && argNodes[2].isIntConst && argNodes[2].intVal === 1) {
+        // comb(n, k, 1) で k が安全な定数 (1..30) なら ((1 << k) - 1) の初期マスクへ展開可能（n >= k チェック付き）
+        const n1 = argNodes[0];
+        const n2 = argNodes[1];
+        if (n2.isIntConst && n2.intVal >= 1 && n2.intVal <= 30) {
+            const mask = (1 << n2.intVal) - 1;
+            return {
+                code: '(' + n1.code + ' >= ' + n2.intVal + ' ? ' + mask + ' : 0)',
+                isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
+                isInt: true, nonNeg: true, isPureExpr: Boolean(n1.isSimplePure || n1.isPureExpr)
+            };
+        }
+    }
+    return null;
+}
+
+// v = next_comb(expr) を関数呼び出しなしの Gosper's hack ブロックへ展開
+function tryInlineNextCombAssign(jsVar, rawArgExpr, indent, ctx) {
+    if (!ctx || !ctx.opt || !ctx.opt.enabled || ctx.usesDynamicVar) return null;
+    const argNode = transpileExpressionToJsNode(rawArgExpr, ctx);
+    if (!argNode.isInt) return null;
+
+    const uid = ctx.opt.inlineCounter++;
+    const cName = '_nc_c' + uid;
+    const rName = '_nc_r' + uid;
+    const inner = indent + '    ';
+
+    if (argNode.isSimplePure) {
+        const vCode = argNode.code;
+        return indent + '{\n' +
+               inner + 'const ' + cName + ' = ' + vCode + ' & -' + vCode + ', ' + rName + ' = ' + vCode + ' + ' + cName + ';\n' +
+               inner + jsVar + ' = ' + rName + ' + ((((' + rName + ' ^ ' + vCode + ') >>> 2) / ' + cName + ') | 0);\n' +
+               indent + '}';
+    }
+
+    const vName = '_nc_v' + uid;
+    return indent + '{\n' +
+           inner + 'const ' + vName + ' = ' + argNode.code + ', ' + cName + ' = ' + vName + ' & -' + vName + ', ' + rName + ' = ' + vName + ' + ' + cName + ';\n' +
+           inner + jsVar + ' = ' + rName + ' + ((((' + rName + ' ^ ' + vName + ') >>> 2) / ' + cName + ') | 0);\n' +
+           indent + '}';
+}
+
 function emitOptBinaryNumOp(left, right, op) {
     const bothInt = Boolean(left.isInt && right.isInt);
     const pure = Boolean((left.isSimplePure || left.isPureExpr) && (right.isSimplePure || right.isPureExpr));
     if (bothInt) {
         if (op === '+' || op === '-' || op === '*') {
+            const nonNeg = Boolean(op !== '-' && left.nonNeg && right.nonNeg);
+            const isPos = Boolean(nonNeg && (op === '+' ? (left.isPos || right.isPos) : (left.isPos && right.isPos)));
             return {
                 code: '(' + left.code + ' ' + op + ' ' + right.code + ')',
                 isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
                 isInt: true, isPureExpr: pure,
-                nonNeg: Boolean(op !== '-' && left.nonNeg && right.nonNeg)
+                nonNeg: nonNeg, isPos: isPos
             };
         }
         if (op === '/') {
@@ -1628,21 +1816,21 @@ function emitOptBinaryNumOp(left, right, op) {
                 code: 'Math.trunc(' + left.code + ' / ' + right.code + ')',
                 isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
                 isInt: true, isPureExpr: pure,
-                nonNeg: Boolean(left.nonNeg && right.nonNeg)
+                nonNeg: Boolean(left.nonNeg && right.nonNeg), isPos: false
             };
         }
         if (op === '%') {
             return {
                 code: emitInlineModExpr(left.code, left.nonNeg, right),
                 isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
-                isInt: true, nonNeg: true, isPureExpr: pure
+                isInt: true, nonNeg: true, isPos: false, isPureExpr: pure
             };
         }
     }
     return {
         code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')',
         isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
-        isInt: false, nonNeg: false, isPureExpr: false
+        isInt: false, nonNeg: false, isPos: false, isPureExpr: false
     };
 }
 
@@ -1740,12 +1928,13 @@ function tryInlineUserFuncExprCall(resolvedKey, argNodes, ctx) {
     for (let i = 0; i < fm.params.length; i++) {
         const pKey = fm.params[i];
         const useCnt = fm.paramUseCounts[pKey] || 0;
-        const aNode = i < argNodes.length ? argNodes[i] : { code: '""', isInt: false, nonNeg: false, isSimplePure: true, isPureExpr: true };
+        const aNode = i < argNodes.length ? argNodes[i] : { code: '""', isInt: false, nonNeg: false, isPos: false, isSimplePure: true, isPureExpr: true };
         if (useCnt > 1 && !aNode.isSimplePure) return null;
         paramMap[pKey] = {
             code: '(' + aNode.code + ')',
             isInt: Boolean(aNode.isInt),
             nonNeg: Boolean(aNode.nonNeg),
+            isPos: Boolean(aNode.isPos),
             isIntConst: Boolean(aNode.isIntConst),
             intVal: aNode.intVal,
             isSimplePure: Boolean(aNode.isSimplePure),
@@ -1785,10 +1974,10 @@ function tryInlineTailReturnAssign(jsVar, lhsIsInt, resolvedKey, rawArgExprs, in
         const pType = fm.paramTypes[i];
         const argNode = i < rawArgExprs.length
             ? transpileExpressionToJsNode(rawArgExprs[i], ctx)
-            : { code: (pType === 'INT' ? '0' : '""'), isInt: (pType === 'INT'), nonNeg: (pType === 'INT') };
+            : { code: (pType === 'INT' ? '0' : '""'), isInt: (pType === 'INT'), nonNeg: (pType === 'INT'), isPos: false };
         initChunks.push(prefix + pKey + ' = ' + argNode.code);
         if (!fm.paramMutated.has(pKey)) {
-            inlineLocalMeta[pKey] = { isInt: Boolean(argNode.isInt), nonNeg: Boolean(argNode.nonNeg) };
+            inlineLocalMeta[pKey] = { isInt: Boolean(argNode.isInt), nonNeg: Boolean(argNode.nonNeg), isPos: Boolean(argNode.isPos) };
         }
     }
 
@@ -1890,10 +2079,10 @@ function tryInlineUserFuncStmtCall(resolvedKey, rawArgExprs, indent, ctx) {
         const pType = fm.paramTypes[i];
         const argNode = i < rawArgExprs.length
             ? transpileExpressionToJsNode(rawArgExprs[i], ctx)
-            : { code: (pType === 'INT' ? '0' : '""'), isInt: (pType === 'INT'), nonNeg: (pType === 'INT') };
+            : { code: (pType === 'INT' ? '0' : '""'), isInt: (pType === 'INT'), nonNeg: (pType === 'INT'), isPos: false };
         initChunks.push(prefix + pKey + ' = ' + argNode.code);
         if (!fm.paramMutated.has(pKey)) {
-            inlineLocalMeta[pKey] = { isInt: Boolean(argNode.isInt), nonNeg: Boolean(argNode.nonNeg) };
+            inlineLocalMeta[pKey] = { isInt: Boolean(argNode.isInt), nonNeg: Boolean(argNode.nonNeg), isPos: Boolean(argNode.isPos) };
         }
     }
 

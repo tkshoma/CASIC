@@ -37,6 +37,7 @@ const GAME_GFX_FUNCS = new Set([
 const DIRECT_BUILTIN_FUNCS = new Set([
     'abs', 'not', 'sqrt', 'round', 'floor', 'ceil', 'trunc',
     'min', 'max', 'sum', 'len', 'clamp', 'find', 'bs',
+    'bit', 'comb', 'next_comb',
     'ord', 'chr', 'str', 'num', 'big', 'if'
 ]);
 
@@ -834,10 +835,12 @@ function transpileTokensToJsNode(tokens, ctx) {
             if (t && t.type === 'OP' && (t.value === '<<' || t.value === '>>')) {
                 const op = consume().value;
                 const right = parseConcat();
-                left = {
-                    code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')',
-                    isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true, isInt: false, nonNeg: false
-                };
+                left = (typeof emitOptShiftOp === 'function')
+                    ? emitOptShiftOp(left, right, op)
+                    : {
+                        code: '_rt.numOp(' + left.code + ', ' + right.code + ', ' + JSON.stringify(op) + ')',
+                        isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true, isInt: false, nonNeg: false
+                    };
             } else {
                 break;
             }
@@ -966,14 +969,14 @@ function transpileTokensToJsNode(tokens, ctx) {
                 return {
                     code: String(negVal),
                     isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
-                    isInt: true, nonNeg: negVal >= 0, isIntConst: true, intVal: negVal, isSimplePure: true, isPureExpr: true
+                    isInt: true, nonNeg: negVal >= 0, isPos: negVal >= 1, isIntConst: true, intVal: negVal, isSimplePure: true, isPureExpr: true
                 };
             }
             if (operand.isInt) {
                 return {
                     code: '(-(' + operand.code + '))',
                     isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
-                    isInt: true, nonNeg: false, isPureExpr: Boolean(operand.isSimplePure || operand.isPureExpr)
+                    isInt: true, nonNeg: false, isPos: false, isPureExpr: Boolean(operand.isSimplePure || operand.isPureExpr)
                 };
             }
             return {
@@ -1113,7 +1116,7 @@ function transpileTokensToJsNode(tokens, ctx) {
                 return {
                     code: t.value,
                     isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true,
-                    isInt: true, nonNeg: numV >= 0, isIntConst: true, intVal: numV, isSimplePure: true, isPureExpr: true
+                    isInt: true, nonNeg: numV >= 0, isPos: numV >= 1, isIntConst: true, intVal: numV, isSimplePure: true, isPureExpr: true
                 };
             }
             return { code: JSON.stringify(t.value), isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true, isSimplePure: true, isPureExpr: true };
@@ -1180,6 +1183,12 @@ function transpileTokensToJsNode(tokens, ctx) {
                     }
                 }
 
+                // ビット演算系組み込み関数（band, bor, bxor, bnot, bit, comb初期マスク）のインライン展開
+                if (typeof emitOptBitwiseFunc === 'function') {
+                    const bitInlined = emitOptBitwiseFunc(normFn, argNodes);
+                    if (bitInlined) return bitInlined;
+                }
+
                 // 整数確定引数に対する頻出組み込み関数のインライン展開
                 if (normFn === 'abs' && argNodes.length === 1 && argNodes[0].isInt) {
                     return {
@@ -1214,9 +1223,12 @@ function transpileTokensToJsNode(tokens, ctx) {
                     return a.code;
                 });
 
-                const isBoolFn = (normFn === 'not' || normFn === 'has' || normFn === 'key' || normFn === 'key_down' || normFn === 'key_up' || normFn === 'g_hit');
-                const isIntFn = isBoolFn || normFn === 'len' || normFn === 'find' || normFn === 'bs' || normFn === 'ord';
-                const isDirectFn = isIntFn || ['abs', 'sqrt', 'round', 'floor', 'ceil', 'trunc', 'fix', 'min', 'max', 'sum', 'gcd', 'lcm', 'base', 'clamp', 'dist', 'sin', 'cos', 'tan', 'dx', 'dy', 'atan2', 'angle', 'band', 'bor', 'bxor', 'bnot', 'big', 'num', 'time'].indexOf(normFn) !== -1;
+                const isBoolFn = (normFn === 'not' || normFn === 'has' || normFn === 'key' || normFn === 'key_down' || normFn === 'key_up' || normFn === 'g_hit' || (normFn === 'bit' && argNodes.length >= 2));
+                const isIntFn = isBoolFn || normFn === 'len' || normFn === 'find' || normFn === 'bs' || normFn === 'ord' ||
+                    (normFn === 'comb' && argNodes.length >= 2 && argNodes.every(function(a) { return a.isInt; })) ||
+                    (normFn === 'next_comb' && argNodes.length >= 1 && argNodes[0].isInt);
+                const isDirectFn = isIntFn || normFn === 'bit' || normFn === 'comb' || normFn === 'next_comb' ||
+                    ['abs', 'sqrt', 'round', 'floor', 'ceil', 'trunc', 'fix', 'min', 'max', 'sum', 'gcd', 'lcm', 'base', 'clamp', 'dist', 'sin', 'cos', 'tan', 'dx', 'dy', 'atan2', 'angle', 'band', 'bor', 'bxor', 'bnot', 'big', 'num', 'time'].indexOf(normFn) !== -1;
 
                 if (DIRECT_BUILTIN_FUNCS.has(normFn)) {
                     return {
@@ -1231,8 +1243,8 @@ function transpileTokensToJsNode(tokens, ctx) {
                 };
             }
 
-            if (key === 'true') return { code: '1', isTrueSpecial: true, identName: 'true', isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isIntConst: true, intVal: 1, isSimplePure: true, isPureExpr: true };
-            if (key === 'false') return { code: '0', isTrueSpecial: false, identName: 'false', isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isIntConst: true, intVal: 0, isSimplePure: true, isPureExpr: true };
+            if (key === 'true') return { code: '1', isTrueSpecial: true, identName: 'true', isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isPos: true, isIntConst: true, intVal: 1, isSimplePure: true, isPureExpr: true };
+            if (key === 'false') return { code: '0', isTrueSpecial: false, identName: 'false', isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isPos: false, isIntConst: true, intVal: 0, isSimplePure: true, isPureExpr: true };
 
             if (ctx.inlineParamMap && Object.prototype.hasOwnProperty.call(ctx.inlineParamMap, key)) {
                 return Object.assign({ identName: name }, ctx.inlineParamMap[key]);
@@ -1262,10 +1274,11 @@ function transpileTokensToJsNode(tokens, ctx) {
 
             const vIsInt = (typeof getOptVarType === 'function') && (getOptVarType(key, ctx) === 'INT');
             const vNonNeg = (typeof isOptVarNonNeg === 'function') && isOptVarNonNeg(key, ctx);
+            const vIsPos = (typeof isOptVarPos === 'function') && isOptVarPos(key, ctx);
             return {
                 code: toJsVarName(key, ctx),
                 isTrueSpecial: false, identName: key, isBoolInt: false, isDirectVarVal: true,
-                isInt: vIsInt, nonNeg: vNonNeg, isSimplePure: true, isPureExpr: true
+                isInt: vIsInt, nonNeg: vNonNeg, isPos: vIsPos, isSimplePure: true, isPureExpr: true
             };
         }
 
@@ -1427,7 +1440,6 @@ function tryTranspileBracketAssignment(trimmed, ctx) {
         ? { code: defaultRhs, isInt: (defaultRhs === '1' || defaultRhs === '0'), isIntConst: (defaultRhs === '1' || defaultRhs === '0'), intVal: Number(defaultRhs), nonNeg: true, isDirectVarVal: true, isSimplePure: true, isPureExpr: true }
         : transpileExpressionToJsNode(rhsRaw, ctx);
 
-    // 1次元配列の単純代入・数値複合代入を高速展開
     if (indexNodes.length === 1 && indexNodes[0].isInt && rhsNode.isDirectVarVal) {
         const arrInfo = (typeof getOptArrInfo === 'function') ? getOptArrInfo(targetName, ctx) : { is1D: false, elemType: 'ANY', elemNonNeg: false };
         if (arrInfo.is1D) {
@@ -1477,20 +1489,30 @@ function tryTranspileVariableAssignment(trimmed, ctx, indent) {
     const curExpr = isSysVar ? ('_rt.getSysVar(' + JSON.stringify(key) + ', ' + jsVar + ')') : jsVar;
     const lhsIsInt = !isSysVar && (typeof getOptVarType === 'function') && (getOptVarType(key, ctx) === 'INT');
 
-    // 右辺が短い末尾 return 関数呼び出し (v = f(args...)) の場合はブロック展開する
-    if (op === '=' && !isSysVar && rhsRaw !== '' && typeof tryInlineTailReturnAssign === 'function') {
+    // 右辺が next_comb(...) または短い末尾 return ユーザー関数の場合はブロック展開する
+    if (op === '=' && !isSysVar && rhsRaw !== '') {
         const rhsIdentLen = (typeof readFunctionPathLength === 'function') ? readFunctionPathLength(rhsRaw) : 0;
         if (rhsIdentLen > 0) {
             const rhsFnKey = normalizeCasicIdent(rhsRaw.slice(0, rhsIdentLen));
             const rhsAfter = cleanText(rhsRaw.slice(rhsIdentLen));
-            if (rhsAfter.startsWith('(') && !COMMAND_KEYWORDS.has(rhsFnKey) && !BUILTIN_FUNCTION_NAMES.has(normalizeFunctionName(rhsFnKey))) {
-                const resolvedKey = resolveTranspileUserFuncKey(rhsFnKey, ctx);
-                if (resolvedKey !== null) {
-                    const paren = extractParenHead(rhsAfter);
-                    if (paren && paren.after === '') {
+            if (rhsAfter.startsWith('(')) {
+                const paren = extractParenHead(rhsAfter);
+                if (paren && paren.after === '') {
+                    const normFnKey = normalizeFunctionName(rhsFnKey);
+                    if (normFnKey === 'next_comb' && typeof tryInlineNextCombAssign === 'function') {
                         const rawArgs = paren.inside !== '' ? splitTopLevelComma(paren.inside) : [];
-                        const inlinedBlock = tryInlineTailReturnAssign(jsVar, lhsIsInt, resolvedKey, rawArgs, indent, ctx);
-                        if (inlinedBlock !== null) return inlinedBlock;
+                        if (rawArgs.length === 1) {
+                            const inlinedNc = tryInlineNextCombAssign(jsVar, rawArgs[0], indent, ctx);
+                            if (inlinedNc !== null) return inlinedNc;
+                        }
+                    }
+                    if (!COMMAND_KEYWORDS.has(rhsFnKey) && !BUILTIN_FUNCTION_NAMES.has(normFnKey) && typeof tryInlineTailReturnAssign === 'function') {
+                        const resolvedKey = resolveTranspileUserFuncKey(rhsFnKey, ctx);
+                        if (resolvedKey !== null) {
+                            const rawArgs = paren.inside !== '' ? splitTopLevelComma(paren.inside) : [];
+                            const inlinedBlock = tryInlineTailReturnAssign(jsVar, lhsIsInt, resolvedKey, rawArgs, indent, ctx);
+                            if (inlinedBlock !== null) return inlinedBlock;
+                        }
                     }
                 }
             }
@@ -2446,7 +2468,6 @@ function transpileCasicToJs(includeRuntime, exportFormat, includeSourceComment) 
         ctx.opt = analyzeProgramForOptimization(parsedFiles, ctx);
     }
 
-    // ここからコード生成とスコープ追跡を開始
     ctx.trackScopes = true;
 
     // パス2: 非エントリーファイルの関数定義をトランスパイル

@@ -658,7 +658,7 @@ const BUILTIN_FUNCTION_NAMES = new Set([
     'min', 'max', 'sum', 'gcd', 'lcm',
     'base', 'clamp', 'dist', 'fix',
     'sin', 'cos', 'tan', 'atan2', 'dx', 'dy', 'angle',
-    'band', 'bor', 'bxor', 'bnot',
+    'bit', 'comb', 'next_comb', 'band', 'bor', 'bxor', 'bnot',
     'rand', 'rand.', 'hrand', 'hrand.',
     'hash', 'md5', 'sha256',
     'big', 'num', 'str',
