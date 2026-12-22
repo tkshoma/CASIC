@@ -37,8 +37,9 @@ const GAME_GFX_FUNCS = new Set([
 const DIRECT_BUILTIN_FUNCS = new Set([
     'abs', 'not', 'sqrt', 'round', 'floor', 'ceil', 'trunc',
     'min', 'max', 'sum', 'len', 'clamp', 'find', 'bs',
+    'log', 'log2', 'log10', 'pow',
     'bit', 'comb', 'next_comb',
-    'ord', 'chr', 'str', 'num', 'big', 'if'
+    'ord', 'chr', 'str', 'num', 'big', 'quad', 'if'
 ]);
 
 function normalizeCasicIdent(rawName) {
@@ -593,8 +594,16 @@ function tokenizeExpressionForTranspile(exprStr) {
                 else if (exprStr[end] === '.' && !hasDot) { hasDot = true; end++; }
                 else break;
             }
-            if (!hasDot && (exprStr[end] === 'n' || exprStr[end] === 'N')) end++;
-            tokens.push({ type: 'NUMBER', value: exprStr.slice(i, end) });
+            let suffix = '';
+            if (!hasDot && (exprStr[end] === 'n' || exprStr[end] === 'N')) {
+                suffix = 'n';
+                end++;
+            } else if (exprStr[end] === 'q' || exprStr[end] === 'Q') {
+                suffix = 'q';
+                end++;
+            }
+            const rawVal = exprStr.slice(i, suffix ? (end - 1) : end) + suffix;
+            tokens.push({ type: 'NUMBER', value: rawVal });
             i = end;
             afterValue = true;
             continue;
@@ -1119,6 +1128,9 @@ function transpileTokensToJsNode(tokens, ctx) {
                     isInt: true, nonNeg: numV >= 0, isPos: numV >= 1, isIntConst: true, intVal: numV, isSimplePure: true, isPureExpr: true
                 };
             }
+            if (ctx && ctx.usedBuiltins && t.value.endsWith('q')) {
+                ctx.usedBuiltins.add('quad');
+            }
             return { code: JSON.stringify(t.value), isTrueSpecial: false, isBoolInt: false, isDirectVarVal: true, isSimplePure: true, isPureExpr: true };
         }
 
@@ -1226,8 +1238,10 @@ function transpileTokensToJsNode(tokens, ctx) {
                 const isBoolFn = (normFn === 'not' || normFn === 'has' || normFn === 'key' || normFn === 'key_down' || normFn === 'key_up' || normFn === 'g_hit' || (normFn === 'bit' && argNodes.length >= 2));
                 const isIntFn = isBoolFn || normFn === 'len' || normFn === 'find' || normFn === 'bs' || normFn === 'ord' ||
                     (normFn === 'comb' && argNodes.length >= 2 && argNodes.every(function(a) { return a.isInt; })) ||
-                    (normFn === 'next_comb' && argNodes.length >= 1 && argNodes[0].isInt);
+                    (normFn === 'next_comb' && argNodes.length >= 1 && argNodes[0].isInt) ||
+                    (normFn === 'pow' && argNodes.length >= 3 && argNodes[0].isInt && argNodes[1].isInt && argNodes[2].isInt);
                 const isDirectFn = isIntFn || normFn === 'bit' || normFn === 'comb' || normFn === 'next_comb' ||
+                    normFn === 'quad' || normFn === 'log' || normFn === 'log2' || normFn === 'log10' || normFn === 'pow' ||
                     ['abs', 'sqrt', 'round', 'floor', 'ceil', 'trunc', 'fix', 'min', 'max', 'sum', 'gcd', 'lcm', 'base', 'clamp', 'dist', 'sin', 'cos', 'tan', 'dx', 'dy', 'atan2', 'angle', 'band', 'bor', 'bxor', 'bnot', 'big', 'num', 'time'].indexOf(normFn) !== -1;
 
                 if (DIRECT_BUILTIN_FUNCS.has(normFn)) {

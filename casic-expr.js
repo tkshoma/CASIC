@@ -303,7 +303,7 @@ function extractParenHead(str) {
 }
 
 // ==========================================
-// 3. 式のトークナイザ & ASTプリコンパイラ（処理順 1〜15 + 名前空間ドット + 逆順添字 ;）
+// 3. 式のトークナイザ & ASTプリコンパイラ（処理順 1〜15 + quad(q)リテラル + 名前空間ドット + 逆順添字 ;）
 // ==========================================
 
 function tokenizeExpression(exprStr) {
@@ -532,12 +532,19 @@ function tokenizeExpression(exprStr) {
                 }
             }
             let hasBigSuffix = false;
+            let hasQuadSuffix = false;
             if (!hasDot && (exprStr[end] === 'n' || exprStr[end] === 'N')) {
                 hasBigSuffix = true;
                 end++;
+            } else if (exprStr[end] === 'q' || exprStr[end] === 'Q') {
+                hasQuadSuffix = true;
+                end++;
             }
-            const numStr = exprStr.slice(i, end);
-            const tokenVal = (!hasDot && !hasBigSuffix && isCanonicalSafeIntString(numStr))
+            const rawNumStr = exprStr.slice(i, end);
+            const numStr = hasQuadSuffix
+                ? (rawNumStr.slice(0, -1) + 'q')
+                : (hasBigSuffix ? (rawNumStr.slice(0, -1) + 'n') : rawNumStr);
+            const tokenVal = (!hasDot && !hasBigSuffix && !hasQuadSuffix && isCanonicalSafeIntString(numStr))
                 ? Number(numStr)
                 : numStr;
             tokens.push({ type: 'NUMBER', value: tokenVal });

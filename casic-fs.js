@@ -11,6 +11,17 @@ const casicFs = (function() {
     const FONT_EXTS = new Set(['ttf', 'otf', 'woff', 'woff2']);
     const TEXT_EXTS = new Set(['casic', 'txt', 'json', 'csv', 'md', 'js', 'html', 'css', 'xml']);
 
+    const MIME_BY_EXT = {
+        png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+        webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon',
+        wav: 'audio/wav', mp3: 'audio/mpeg', ogg: 'audio/ogg', m4a: 'audio/mp4',
+        aac: 'audio/aac', flac: 'audio/flac', opus: 'audio/opus', webm: 'audio/webm',
+        ttf: 'font/ttf', otf: 'font/otf', woff: 'font/woff', woff2: 'font/woff2',
+        casic: 'text/plain', txt: 'text/plain', json: 'application/json',
+        csv: 'text/csv', md: 'text/markdown', js: 'text/javascript',
+        html: 'text/html', css: 'text/css', xml: 'application/xml'
+    };
+
     const rootNode = {
         id: 'root',
         name: '',
@@ -27,10 +38,22 @@ const casicFs = (function() {
     let isSidebarOpen = false;
     let fontCounter = 1;
 
+    function notifyStorageChanged() {
+        if (typeof casicStorage !== 'undefined' && typeof casicStorage.notifyProjectChanged === 'function') {
+            casicStorage.notifyProjectChanged();
+        }
+    }
+
     function getExt(name) {
         const s = String(name || '');
         const idx = s.lastIndexOf('.');
         return idx > 0 ? s.slice(idx + 1).toLowerCase() : '';
+    }
+
+    function guessMimeType(name, fallbackMime) {
+        if (fallbackMime) return fallbackMime;
+        const ext = getExt(name);
+        return MIME_BY_EXT[ext] || 'application/octet-stream';
     }
 
     function detectAssetKind(name, mimeType) {
@@ -152,6 +175,52 @@ const casicFs = (function() {
         return out;
     }
 
+    function revokeSubtreeUrls(node) {
+        if (node.type === 'file' && node.objectUrl) {
+            try { URL.revokeObjectURL(node.objectUrl); } catch (e) {}
+        }
+        if (node.children) {
+            for (let i = 0; i < node.children.length; i++) {
+                revokeSubtreeUrls(node.children[i]);
+            }
+        }
+    }
+
+    function ensureFolderChain(folderSegs) {
+        let cur = rootNode;
+        for (let i = 0; i < folderSegs.length; i++) {
+            const seg = String(folderSegs[i] || '').trim();
+            if (!seg) continue;
+            let next = cur.children.find(c => c.type === 'folder' && c.name.toLowerCase() === seg.toLowerCase());
+            if (!next) {
+                next = {
+                    id: genId(),
+                    name: seg,
+                    type: 'folder',
+                    expanded: true,
+                    children: []
+                };
+                cur.children.push(next);
+                sortChildren(cur);
+            }
+            cur = next;
+        }
+        return cur;
+    }
+
+    function pruneEmptyFolders(folderNode) {
+        if (!folderNode || !folderNode.children) return;
+        for (let i = folderNode.children.length - 1; i >= 0; i--) {
+            const child = folderNode.children[i];
+            if (child.type === 'folder') {
+                pruneEmptyFolders(child);
+                if (child.children.length === 0) {
+                    folderNode.children.splice(i, 1);
+                }
+            }
+        }
+    }
+
     function saveActiveEditorContent() {
         if (!activeFileId) return;
         const node = findNodeById(activeFileId);
@@ -225,12 +294,93 @@ const casicFs = (function() {
         }
     }
 
+    function blobToDataUrlAsync(blob) {
+        return new Promise(function(resolve) {
+            const reader = new FileReader();
+            reader.onload = function() { resolve(String(reader.result || '')); };
+            reader.onerror = function() { resolve(''); };
+            reader.readAsDataURL(blob);
+        });
+    }
+
+    async function addAssetFromBytes(relPath, rawBytes, mimeHint) {
+        const norm = normalizeRelPath(relPath);
+        if (!norm) return null;
+        const segs = norm.split('/');
+        const fileName = segs.pop();
+        if (!fileName) return null;
+
+        const folder = ensureFolderChain(segs);
+        const mime = guessMimeType(fileName, mimeHint);
+        const kind = detectAssetKind(fileName, mime);
+
+        const existing = folder.children.find(c => c.type === 'file' && c.name.toLowerCase() === fileName.toLowerCase());
+        if (existing) {
+            if (existing.objectUrl) {
+                try { URL.revokeObjectURL(existing.objectUrl); } catch (e) {}
+            }
+            const idx = folder.children.indexOf(existing);
+            if (idx !== -1) folder.children.splice(idx, 1);
+        }
+
+        const bytes = rawBytes instanceof Uint8Array ? new Uint8Array(rawBytes) : new Uint8Array(rawBytes);
+
+        if (isEditableKind(kind)) {
+            const text = new TextDecoder('utf-8').decode(bytes);
+            const node = {
+                id: existing ? existing.id : genId(),
+                name: fileName,
+                type: 'file',
+                assetKind: kind,
+                content: text,
+                mimeType: mime
+            };
+            folder.children.push(node);
+            folder.expanded = true;
+            sortChildren(folder);
+            return node;
+        }
+
+        const blob = new Blob([bytes], { type: mime });
+        const objUrl = URL.createObjectURL(blob);
+        const dataUrl = await blobToDataUrlAsync(blob);
+
+        const node = {
+            id: existing ? existing.id : genId(),
+            name: fileName,
+            type: 'file',
+            assetKind: kind,
+            mimeType: mime,
+            bytes: bytes,
+            dataUrl: dataUrl,
+            objectUrl: objUrl,
+            img: null,
+            fontFamily: null
+        };
+
+        if (kind === 'image') {
+            const img = new Image();
+            img.onload = function() {
+                if (activeFileId === node.id) renderAssetPreview(node);
+            };
+            img.src = objUrl;
+            node.img = img;
+        } else if (kind === 'font') {
+            const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+            registerFontFace(node, ab);
+        }
+
+        folder.children.push(node);
+        folder.expanded = true;
+        sortChildren(folder);
+        return node;
+    }
+
     function importSingleFileToFolder(file, folderId) {
         return new Promise(function(resolve) {
             const folder = findNodeById(folderId) || rootNode;
             const kind = detectAssetKind(file.name, file.type);
 
-            // 同名ファイルがあれば上書き更新
             const existing = folder.children.find(c => c.type === 'file' && c.name.toLowerCase() === file.name.toLowerCase());
             if (existing) {
                 if (existing.objectUrl) {
@@ -261,12 +411,11 @@ const casicFs = (function() {
                 return;
             }
 
-            // バイナリ（画像・音声・フォント等）：ArrayBuffer と DataURL の両方を保持
             const abReader = new FileReader();
             abReader.onload = function() {
                 const buf = abReader.result;
                 const bytes = new Uint8Array(buf);
-                const mime = file.type || (kind === 'image' ? 'image/png' : (kind === 'audio' ? 'audio/mpeg' : 'application/octet-stream'));
+                const mime = guessMimeType(file.name, file.type);
                 const blob = new Blob([bytes], { type: mime });
                 const objUrl = URL.createObjectURL(blob);
 
@@ -310,15 +459,189 @@ const casicFs = (function() {
 
     async function importFilesToFolder(fileList, folderId) {
         if (!fileList || fileList.length === 0) return;
+
+        // .casicp プロジェクトファイルがドロップ／選択された場合は保存モジュールへ委譲
+        if (fileList.length === 1 && /\.casicp$/i.test(fileList[0].name) && typeof casicStorage !== 'undefined' && typeof casicStorage.importUploadedFile === 'function') {
+            await casicStorage.importUploadedFile(fileList[0]);
+            return;
+        }
+
         const targetFolderId = folderId || selectedFolderId || 'root';
         let lastNode = null;
         for (let i = 0; i < fileList.length; i++) {
+            if (/\.casicp$/i.test(fileList[i].name)) continue;
             const added = await importSingleFileToFolder(fileList[i], targetFolderId);
             if (added) lastNode = added;
         }
         renderSidebarTree();
         if (lastNode) {
             openFileInEditor(lastNode.id);
+        }
+        if (typeof syncMainFunctions === 'function') syncMainFunctions();
+        notifyStorageChanged();
+    }
+
+    // ==========================================
+    // 保存・復元用スナップショット & 一括置換API
+    // ==========================================
+
+    function exportCodeSnapshot() {
+        const allCasic = getAllCasicFiles();
+        return allCasic.map(function(f) {
+            return { path: f.path, content: f.content };
+        }).sort(function(a, b) {
+            return a.path.localeCompare(b.path, 'en');
+        });
+    }
+
+    function exportProjectForPackage() {
+        saveActiveEditorContent();
+        const entry = getEntryCasicFile();
+        const entryPath = entry ? entry.path : 'main.casic';
+        const srcFiles = [];
+        const assetFiles = [];
+
+        const allNodes = getAllAssetNodesForExport();
+        for (let i = 0; i < allNodes.length; i++) {
+            const n = allNodes[i];
+            if (n.assetKind === 'casic') {
+                srcFiles.push({ path: n.path, content: String(n.content || '') });
+            } else if (n.assetKind === 'text') {
+                assetFiles.push({
+                    path: n.path,
+                    data: new TextEncoder().encode(String(n.content || '')),
+                    mimeType: n.mimeType || 'text/plain'
+                });
+            } else if (n.bytes) {
+                assetFiles.push({
+                    path: n.path,
+                    data: n.bytes,
+                    mimeType: n.mimeType || guessMimeType(n.name, '')
+                });
+            }
+        }
+        return { entryPath: entryPath, srcFiles: srcFiles, assetFiles: assetFiles };
+    }
+
+    function removeAllCasicFilesFromNode(folderNode) {
+        if (!folderNode || !folderNode.children) return;
+        for (let i = folderNode.children.length - 1; i >= 0; i--) {
+            const c = folderNode.children[i];
+            if (c.type === 'folder') {
+                removeAllCasicFilesFromNode(c);
+            } else if (c.type === 'file' && c.assetKind === 'casic') {
+                folderNode.children.splice(i, 1);
+            }
+        }
+    }
+
+    function replaceCodeFiles(codeEntries, preferredEntryPath) {
+        removeAllCasicFilesFromNode(rootNode);
+        pruneEmptyFolders(rootNode);
+        openTabIds = openTabIds.filter(function(id) { return Boolean(findNodeById(id)); });
+        if (activeFileId && !findNodeById(activeFileId)) activeFileId = null;
+
+        const list = (Array.isArray(codeEntries) && codeEntries.length > 0)
+            ? codeEntries
+            : [{ path: 'main.casic', content: '' }];
+
+        let firstNode = null;
+        let preferredNode = null;
+        const prefLower = preferredEntryPath ? normalizeRelPath(preferredEntryPath).toLowerCase() : '';
+
+        for (let i = 0; i < list.length; i++) {
+            const norm = normalizeRelPath(list[i].path || 'main.casic');
+            if (!norm) continue;
+            const segs = norm.split('/');
+            let fileName = segs.pop() || 'main.casic';
+            if (!/\.casic$/i.test(fileName)) fileName += '.casic';
+            const folder = ensureFolderChain(segs);
+            const node = {
+                id: genId(),
+                name: fileName,
+                type: 'file',
+                assetKind: 'casic',
+                content: String(list[i].content ?? ''),
+                mimeType: 'text/plain'
+            };
+            folder.children.push(node);
+            folder.expanded = true;
+            sortChildren(folder);
+            if (!firstNode) firstNode = node;
+            const fullPath = getNodePath(node.id).toLowerCase();
+            if (prefLower && fullPath === prefLower) preferredNode = node;
+            if (!preferredNode && fullPath === 'main.casic') preferredNode = node;
+        }
+
+        const targetNode = preferredNode || firstNode;
+        selectedNodeId = targetNode ? targetNode.id : 'root';
+        selectedFolderId = 'root';
+        activeFileId = null;
+        openTabIds = [];
+
+        if (targetNode) {
+            openFileInEditor(targetNode.id);
+        } else {
+            renderFileTabs();
+            renderSidebarTree();
+        }
+        if (typeof syncMainFunctions === 'function') syncMainFunctions();
+    }
+
+    async function replaceAllProjectFiles(codeEntries, assetEntries, preferredEntryPath) {
+        revokeSubtreeUrls(rootNode);
+        rootNode.children = [];
+        openTabIds = [];
+        activeFileId = null;
+        selectedNodeId = 'root';
+        selectedFolderId = 'root';
+
+        const list = (Array.isArray(codeEntries) && codeEntries.length > 0)
+            ? codeEntries
+            : [{ path: 'main.casic', content: '' }];
+
+        let firstNode = null;
+        let preferredNode = null;
+        const prefLower = preferredEntryPath ? normalizeRelPath(preferredEntryPath).toLowerCase() : '';
+
+        for (let i = 0; i < list.length; i++) {
+            const norm = normalizeRelPath(list[i].path || 'main.casic');
+            if (!norm) continue;
+            const segs = norm.split('/');
+            let fileName = segs.pop() || 'main.casic';
+            if (!/\.casic$/i.test(fileName)) fileName += '.casic';
+            const folder = ensureFolderChain(segs);
+            const node = {
+                id: genId(),
+                name: fileName,
+                type: 'file',
+                assetKind: 'casic',
+                content: String(list[i].content ?? ''),
+                mimeType: 'text/plain'
+            };
+            folder.children.push(node);
+            folder.expanded = true;
+            sortChildren(folder);
+            if (!firstNode) firstNode = node;
+            const fullPath = getNodePath(node.id).toLowerCase();
+            if (prefLower && fullPath === prefLower) preferredNode = node;
+            if (!preferredNode && fullPath === 'main.casic') preferredNode = node;
+        }
+
+        if (Array.isArray(assetEntries)) {
+            for (let i = 0; i < assetEntries.length; i++) {
+                const a = assetEntries[i];
+                if (!a || !a.path || !a.bytes) continue;
+                await addAssetFromBytes(a.path, a.bytes, a.mimeType || '');
+            }
+        }
+
+        const targetNode = preferredNode || firstNode;
+        if (targetNode) {
+            openFileInEditor(targetNode.id);
+        } else {
+            renderFileTabs();
+            renderSidebarTree();
         }
         if (typeof syncMainFunctions === 'function') syncMainFunctions();
     }
@@ -592,6 +915,7 @@ const casicFs = (function() {
         renderFileTabs();
         renderSidebarTree();
         if (typeof syncMainFunctions === 'function') syncMainFunctions();
+        notifyStorageChanged();
         return true;
     }
 
@@ -676,7 +1000,6 @@ const casicFs = (function() {
                     }
                 };
 
-                // ドラッグ開始（ツリー内移動）
                 row.addEventListener('dragstart', function(e) {
                     draggingNodeId = node.id;
                     e.dataTransfer.effectAllowed = 'move';
@@ -686,7 +1009,6 @@ const casicFs = (function() {
                     draggingNodeId = null;
                 });
 
-                // ドラッグオーバー（ツリー内移動 ＆ 外部PCファイルドロップ）
                 row.addEventListener('dragover', function(e) {
                     e.preventDefault();
                     e.stopPropagation();
@@ -793,6 +1115,7 @@ const casicFs = (function() {
             const node = createTextFileNode(selectedFolderId, name, '');
             renderSidebarTree();
             openFileInEditor(node.id);
+            notifyStorageChanged();
         } catch (e) {
             alert(e.message);
         }
@@ -810,6 +1133,7 @@ const casicFs = (function() {
             selectedNodeId = node.id;
             selectedFolderId = node.id;
             renderSidebarTree();
+            notifyStorageChanged();
         } catch (e) {
             alert(e.message);
         }
@@ -850,6 +1174,7 @@ const casicFs = (function() {
         renderFileTabs();
         renderSidebarTree();
         if (typeof syncMainFunctions === 'function') syncMainFunctions();
+        notifyStorageChanged();
     }
 
     function deleteNode(nodeId) {
@@ -884,6 +1209,7 @@ const casicFs = (function() {
         }
         renderSidebarTree();
         if (typeof syncMainFunctions === 'function') syncMainFunctions();
+        notifyStorageChanged();
     }
 
     function triggerImportPicker() {
@@ -929,13 +1255,10 @@ const casicFs = (function() {
     function getEntryCasicFile() {
         const all = getAllCasicFiles();
         if (all.length === 0) return null;
-        // 1. ルート直下の main.casic を最優先
         const rootMain = all.find(f => f.folderPath === '' && f.name.toLowerCase() === 'main.casic');
         if (rootMain) return rootMain;
-        // 2. 現在アクティブな .casic ファイル
         const active = all.find(f => f.id === activeFileId);
         if (active) return active;
-        // 3. 最初に見つかった .casic ファイル
         return all[0];
     }
 
@@ -1033,7 +1356,11 @@ const casicFs = (function() {
         getActiveCasicFile,
         getActiveFileNode,
         getAllAssetNodesForExport,
-        getAllTextsMap
+        getAllTextsMap,
+        exportCodeSnapshot,
+        exportProjectForPackage,
+        replaceCodeFiles,
+        replaceAllProjectFiles
     };
 })();
 
@@ -1090,7 +1417,6 @@ function resolveCasicFontFamily(rawFontName) {
         return '"Zen Maru Gothic", sans-serif';
     }
 
-    // ルート相対パスでフォント検索（.ttf 拡張子省略にも対応）
     let node = casicFs.findNodeByPath(raw, true);
     if (!node) {
         const tryExts = ['.ttf', '.otf', '.woff2', '.woff'];

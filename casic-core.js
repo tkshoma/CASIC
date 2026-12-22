@@ -280,6 +280,14 @@ function isFloatString(str) {
     return dotCount === 1 && digitCount >= 1;
 }
 
+function isQuadString(str) {
+    if (typeof str !== 'string' || str.length < 2) return false;
+    const last = str[str.length - 1];
+    if (last !== 'q' && last !== 'Q') return false;
+    const body = str.slice(0, -1);
+    return isIntString(body) || isFloatString(body);
+}
+
 function isInfinityString(str) {
     if (typeof str === 'number') return !Number.isFinite(str) && !Number.isNaN(str);
     if (!str) return false;
@@ -291,7 +299,34 @@ function isInfinityString(str) {
 
 function isNumericLiteralString(str) {
     if (typeof str === 'number') return !Number.isNaN(str);
-    return isIntString(str) || isBigIntString(str) || isFloatString(str) || isInfinityString(str);
+    return isIntString(str) || isBigIntString(str) || isFloatString(str) || isQuadString(str) || isInfinityString(str);
+}
+
+function expandScientificNumberStr(s) {
+    const m = /^([+-]?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(String(s));
+    if (!m) return String(s);
+    const sign = m[1] === '-' ? '-' : '';
+    const intPart = m[2];
+    const decPart = m[3] || '';
+    const exp = parseInt(m[4], 10);
+    const digits = intPart + decPart;
+    const pointPos = intPart.length + exp;
+    if (pointPos <= 0) {
+        return sign + '0.' + '0'.repeat(-pointPos) + digits;
+    }
+    if (pointPos >= digits.length) {
+        return sign + digits + '0'.repeat(pointPos - digits.length);
+    }
+    return sign + digits.slice(0, pointPos) + '.' + digits.slice(pointPos);
+}
+
+function numToPlainString(n) {
+    if (n === Infinity) return 'inf';
+    if (n === -Infinity) return '-inf';
+    if (!Number.isFinite(n)) return String(n);
+    if (Object.is(n, -0) || n === 0) return '0';
+    const s = String(n);
+    return (s.indexOf('e') !== -1 || s.indexOf('E') !== -1) ? expandScientificNumberStr(s) : s;
 }
 
 function stripZeroWidthChars(str) {
@@ -299,7 +334,7 @@ function stripZeroWidthChars(str) {
 }
 
 function cleanText(str) {
-    if (typeof str === 'number') return String(str);
+    if (typeof str === 'number') return numToPlainString(str);
     const s = String(str ?? '');
     const len = s.length;
     if (len === 0) return '';
@@ -344,9 +379,9 @@ function xorBig(a, b) {
 
 function getCasicUniqKey(v) {
     if (typeof v === 'number') {
-        if (Number.isInteger(v)) return 'N:' + (v === 0 ? '0' : String(v));
+        if (Number.isInteger(v)) return 'N:' + (v === 0 ? '0' : numToPlainString(v));
         if (!Number.isFinite(v)) return v < 0 ? 'N:-inf' : 'N:inf';
-        return 'N:' + normalizeCasicDecimalString(String(v));
+        return 'N:' + normalizeCasicDecimalString(numToPlainString(v));
     }
     if (Array.isArray(v) || isPlainDictObject(v)) {
         return 'O:' + JSON.stringify(v);
@@ -658,10 +693,11 @@ const BUILTIN_FUNCTION_NAMES = new Set([
     'min', 'max', 'sum', 'gcd', 'lcm',
     'base', 'clamp', 'dist', 'fix',
     'sin', 'cos', 'tan', 'atan2', 'dx', 'dy', 'angle',
+    'log', 'log2', 'log10', 'pow',
     'bit', 'comb', 'next_comb', 'band', 'bor', 'bxor', 'bnot',
     'rand', 'rand.', 'hrand', 'hrand.',
     'hash', 'md5', 'sha256',
-    'big', 'num', 'str',
+    'big', 'num', 'str', 'quad',
     'chr', 'ord', 'uni',
     'len', 'rev', 'sort', 'dsort',
     'find', 'count', 'replace',
@@ -909,10 +945,17 @@ function formatFloatStorage(num) {
     if (num === Infinity) return 'inf';
     if (num === -Infinity) return '-inf';
     if (!Number.isFinite(num)) return String(num);
-    if (Math.floor(num) === num) {
-        return String(num) + '.0';
+    if (Object.is(num, -0) || num === 0) return '0.0';
+    const plain = numToPlainString(num);
+    return plain.indexOf('.') === -1 ? (plain + '.0') : plain;
+}
+
+function formatQuadDisplayString(rawQuad) {
+    const body = String(rawQuad).slice(0, -1);
+    if (typeof normalizeCasicDecimalString === 'function') {
+        return normalizeCasicDecimalString(body);
     }
-    return String(num);
+    return body;
 }
 
 function formatDictAsJsonString(dictObj) {
@@ -923,7 +966,7 @@ function formatDictAsJsonString(dictObj) {
         const val = dictObj[k];
         let valStr = '';
         if (typeof val === 'number') {
-            valStr = String(val);
+            valStr = numToPlainString(val);
         } else if (Array.isArray(val)) {
             valStr = formatArrayAsCasicString(val);
         } else if (isPlainDictObject(val)) {
@@ -943,14 +986,17 @@ function formatDictAsJsonString(dictObj) {
 
 function toDisplayString(val) {
     if (typeof val === 'number') {
-        return String(val);
+        return Number.isSafeInteger(val) ? String(val) : numToPlainString(val);
     }
     if (typeof val === 'string') {
         if (isBigIntString(val)) return val.slice(0, -1);
+        if (isQuadString(val)) return formatQuadDisplayString(val);
         if (isFloatString(val)) {
-            const n = Number(val);
-            if (Number.isFinite(n) && Math.floor(n) === n) {
-                return String(Math.trunc(n));
+            const dotIdx = val.indexOf('.');
+            const frac = val.slice(dotIdx + 1);
+            if (/^0+$/.test(frac)) {
+                const intPart = val.slice(0, dotIdx);
+                return intPart === '-0' ? '0' : intPart;
             }
         }
         return val;
@@ -966,7 +1012,7 @@ function toDisplayString(val) {
 
 function formatArrayAsCasicString(arr) {
     if (!Array.isArray(arr)) {
-        if (typeof arr === 'number') return String(arr);
+        if (typeof arr === 'number') return numToPlainString(arr);
         if (isPlainDictObject(arr)) return formatDictAsJsonString(arr);
         const s = toDisplayString(arr);
         if (isNumericLiteralString(s) && !isInfinityString(s)) return s;
@@ -974,7 +1020,7 @@ function formatArrayAsCasicString(arr) {
     }
     const parts = arr.map(function(el) {
         if (typeof el === 'number') {
-            return String(el);
+            return numToPlainString(el);
         }
         if (Array.isArray(el)) {
             return formatArrayAsCasicString(el);
@@ -1004,7 +1050,7 @@ function normalizeJsonValueRec(v) {
         return out;
     }
     if (typeof v === 'number' && Number.isSafeInteger(v)) return v;
-    return toVarStorage(String(v));
+    return toVarStorage(typeof v === 'number' ? numToPlainString(v) : String(v));
 }
 
 function parseCasicJsonToDict(rawVal) {

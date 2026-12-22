@@ -17,6 +17,12 @@ const editorUpdateCallbacks = {};
 
 let isExecutionRunning = false;
 
+function notifyEditorAutosave() {
+    if (typeof casicStorage !== 'undefined' && typeof casicStorage.notifyProjectChanged === 'function') {
+        casicStorage.notifyProjectChanged();
+    }
+}
+
 function setExecutionUIMode(isRunning) {
     isExecutionRunning = isRunning;
     const mainRunBtn = document.querySelector('.button-cluster-row button:first-child');
@@ -64,7 +70,7 @@ function replaceEditorRangeWithUndo(textarea, start, end, insertStr, newSelStart
 // ==========================================
 
 function switchVirtualTab(tabName) {
-    const validTabs = ['code', 'settings', 'js'];
+    const validTabs = ['code', 'save', 'settings', 'js'];
     if (validTabs.indexOf(tabName) === -1) return;
 
     if (typeof casicFs !== 'undefined') {
@@ -90,6 +96,10 @@ function switchVirtualTab(tabName) {
     if (tabName === 'code') {
         syncMainFunctions();
         if (editorUpdateCallbacks['code']) editorUpdateCallbacks['code']();
+    } else if (tabName === 'save') {
+        if (typeof casicStorage !== 'undefined' && typeof casicStorage.renderSaveTabUI === 'function') {
+            casicStorage.renderSaveTabUI();
+        }
     } else if (tabName === 'settings') {
         syncSettingsModalInputs();
     } else if (tabName === 'js') {
@@ -405,7 +415,10 @@ function replaceSingleMatch(editorId) {
         textarea.setSelectionRange(nextIdx, nextIdx + needle.length);
     }
 
-    if (editorId === 'code' && typeof casicFs !== 'undefined') casicFs.saveActiveEditorContent();
+    if (editorId === 'code') {
+        if (typeof casicFs !== 'undefined') casicFs.saveActiveEditorContent();
+        notifyEditorAutosave();
+    }
     onFindInputChanged(editorId);
     syncMainFunctions();
     if (editorId === 'code' && typeof syncPopupCode === 'function') syncPopupCode();
@@ -427,7 +440,10 @@ function replaceAllMatches(editorId) {
 
     const newText = text.split(needle).join(replacement);
     replaceEditorRangeWithUndo(textarea, 0, text.length, newText, newText.length, newText.length);
-    if (editorId === 'code' && typeof casicFs !== 'undefined') casicFs.saveActiveEditorContent();
+    if (editorId === 'code') {
+        if (typeof casicFs !== 'undefined') casicFs.saveActiveEditorContent();
+        notifyEditorAutosave();
+    }
     onFindInputChanged(editorId);
     syncMainFunctions();
     if (editorId === 'code' && typeof syncPopupCode === 'function') syncPopupCode();
@@ -971,8 +987,9 @@ function applySuggestionByIndex(textarea, index, updateEditorCallback) {
     suggestState.selectedIndex = index;
     suggestState.isCycling = true;
 
-    if (textarea.id === 'code' && typeof casicFs !== 'undefined') {
-        casicFs.saveActiveEditorContent();
+    if (textarea.id === 'code') {
+        if (typeof casicFs !== 'undefined') casicFs.saveActiveEditorContent();
+        notifyEditorAutosave();
     }
     if (typeof updateEditorCallback === 'function') {
         updateEditorCallback();
@@ -1399,8 +1416,9 @@ function setupEditor(id, isMain = false) {
         const savedTop = editorBody.scrollTop;
         const savedLeft = editorBody.scrollLeft;
         mutateFn();
-        if (isMain && typeof casicFs !== 'undefined') {
-            casicFs.saveActiveEditorContent();
+        if (isMain) {
+            if (typeof casicFs !== 'undefined') casicFs.saveActiveEditorContent();
+            notifyEditorAutosave();
         }
         update();
         editorBody.scrollTop = savedTop;
@@ -1415,8 +1433,9 @@ function setupEditor(id, isMain = false) {
         if (!suggestState.isCycling) {
             resetSuggestCycle();
         }
-        if (isMain && typeof casicFs !== 'undefined') {
-            casicFs.saveActiveEditorContent();
+        if (isMain) {
+            if (typeof casicFs !== 'undefined') casicFs.saveActiveEditorContent();
+            notifyEditorAutosave();
         }
         update();
         if (isMain && typeof syncPopupCode === 'function') {
@@ -2163,16 +2182,20 @@ window.onload = function() {
     state.outputBuffer = '';
     state.outputTruncateWarned = false;
 
-    document.getElementById('input-data').value = [
-        '3',
-        '10 20',
-        '30 40',
-        '50 60'
-    ].join('\n');
+    const inputEl = document.getElementById('input-data');
+    if (inputEl) {
+        inputEl.value = [
+            '3',
+            '10 20',
+            '30 40',
+            '50 60'
+        ].join('\n');
 
-    document.getElementById('input-data').addEventListener('input', function() {
-        syncPopupInput();
-    });
+        inputEl.addEventListener('input', function() {
+            syncPopupInput();
+            notifyEditorAutosave();
+        });
+    }
 
     const cmdInputEl = document.getElementById('cmdline-input');
     if (cmdInputEl) {
@@ -2204,6 +2227,9 @@ window.onload = function() {
 
     if (typeof casicFs !== 'undefined') {
         casicFs.initDefaultProject('');
+    }
+    if (typeof casicStorage !== 'undefined' && typeof casicStorage.init === 'function') {
+        casicStorage.init();
     }
     syncMainFunctions();
     renderMemoryUI();

@@ -12,15 +12,19 @@
 </head>
 <body>
     <div class="app-shell">
-        <!-- 上部ヘッダーバー（コード/関数/インポートタブを廃止しメイン画面へ統合） -->
+        <!-- 上部ヘッダーバー -->
         <div class="virtual-tab-bar">
             <div class="tab-buttons-group">
                 <button id="btn-toggle-sidebar" class="sidebar-toggle-btn" onclick="casicFs.toggleSidebar()" title="ファイルツリーを開閉">📁</button>
                 <button id="tab-btn-code" class="vtab-btn active" onclick="switchVirtualTab('code')">エディタ</button>
+                <button id="tab-btn-save" class="vtab-btn" onclick="switchVirtualTab('save')">保存</button>
                 <button id="tab-btn-settings" class="vtab-btn" onclick="switchVirtualTab('settings')">設定</button>
                 <button id="tab-btn-js" class="vtab-btn" onclick="switchVirtualTab('js')">JS変換</button>
             </div>
-            <button class="small-tool-btn" style="padding: 4px 12px; font-weight: bold; background-color: #007acc;" onclick="casicCanvas.toggleVisibility()">Canvas表示</button>
+            <div class="tab-bar-right">
+                <span id="autosave-mini-indicator" class="autosave-mini-indicator" title="コードとテスト入力のみ自動保存されます。外部ファイルは「保存」タブから .casicp で保存してください">自動保存待機 (※外部ファイルは自動保存対象外)</span>
+                <button class="small-tool-btn" style="padding: 4px 12px; font-weight: bold; background-color: #007acc;" onclick="casicCanvas.toggleVisibility()">Canvas表示</button>
+            </div>
         </div>
 
         <!-- タブの中身コンテナ -->
@@ -29,7 +33,7 @@
             <!-- ① 統合メイン編集画面 -->
             <div id="tab-pane-code" class="tab-pane">
                 <div class="ide-shell">
-                    <!-- 左側：開閉式ファイルツリーサイドバー（初期状態は折りたたみ＝既存レイアウト維持） -->
+                    <!-- 左側：開閉式ファイルツリーサイドバー -->
                     <aside id="file-sidebar" class="file-sidebar collapsed">
                         <div class="sidebar-header">
                             <span class="sidebar-title">PROJECT</span>
@@ -214,7 +218,79 @@
                 </div>
             </div>
 
-            <!-- ② 設定画面タブ -->
+            <!-- ② 保存・履歴・読み込みタブ -->
+            <div id="tab-pane-save" class="tab-pane hidden">
+                <div class="save-tab-layout">
+                    <!-- ステータス／警告バナー -->
+                    <div id="save-warning-banner" class="save-banner hidden"></div>
+
+                    <!-- 上段：手動保存＆読み込み / 自動保存ステータス -->
+                    <div class="save-top-grid">
+                        <!-- 手動保存・読み込み -->
+                        <div class="save-card">
+                            <div class="save-card-header">
+                                <h3>手動保存・読み込み (.casic / .casicp)</h3>
+                            </div>
+                            <div class="save-card-body">
+                                <div class="save-btn-row">
+                                    <button class="save-action-btn primary" onclick="casicStorage.exportSingleCasicFile()">💾 単体コードを保存 (.casic)</button>
+                                    <button class="save-action-btn green" onclick="casicStorage.exportProjectPackage()">📦 プロジェクト一式を保存 (.casicp)</button>
+                                </div>
+                                <div id="save-drop-zone" class="save-drop-zone" onclick="casicStorage.triggerLoadFilePicker()">
+                                    📂 クリックしてファイルを選択、またはここに <strong>.casic</strong> / <strong>.casicp</strong> をドラッグ＆ドロップ
+                                    <span class="save-drop-sub">拡張子から単体コード / プロジェクト一式を自動判別します（読込前のコードは履歴に自動退避されます）</span>
+                                </div>
+                                <input type="file" id="save-file-input" class="hidden" accept=".casic,.casicp" onchange="casicStorage.handleLoadFileInput(this.files); this.value='';">
+                            </div>
+                        </div>
+
+                        <!-- 自動保存＆履歴コントロール -->
+                        <div class="save-card">
+                            <div class="save-card-header">
+                                <h3>自動保存・履歴スナップショット</h3>
+                                <button class="save-action-btn green" style="padding:4px 12px; font-size:12px;" onclick="casicStorage.saveManualHistory()">📌 履歴に保存</button>
+                            </div>
+                            <div class="save-card-body">
+                                <div class="save-status-row">
+                                    <span>最新状態の自動保存日時:</span>
+                                    <span id="save-last-updated-label" class="save-status-val">まだ自動保存されていません</span>
+                                </div>
+                                <div class="save-note-box">
+                                    ・コード群とテスト入力は最終編集から3秒後およびページ離脱時に自動保存されます（10日間保持）。<br>
+                                    ・過去履歴は30分ごとの自動保存・読込前・復元前・手動保存で最大30件／過去7日分を保持します。<br>
+                                    ・<strong>画像・音声・.ttfフォント・外部テキスト等の外部ファイルは自動保存の対象外です。</strong>外部ファイルを含むプロジェクトは左の「プロジェクト一式を保存 (.casicp)」で保存してください。
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 下段：過去履歴一覧＆プレビュー -->
+                    <div class="save-history-section">
+                        <div class="save-card-header">
+                            <h3>過去履歴一覧 <span id="save-history-count-label" style="font-size:12px; font-weight:normal; color:#aaa; margin-left:6px;">0 / 30 件</span></h3>
+                            <button class="small-tool-btn" onclick="casicStorage.clearAllHistory()" title="過去履歴のみすべて削除（最新状態は残ります）">履歴を全削除</button>
+                        </div>
+                        <div class="save-history-split">
+                            <div class="save-history-list-pane">
+                                <div id="save-history-list" class="save-history-list"></div>
+                            </div>
+                            <div class="save-preview-pane">
+                                <div class="save-preview-header">
+                                    <span id="save-preview-meta" class="save-preview-meta">左の一覧から履歴を選択すると内容をプレビューできます</span>
+                                    <div class="save-preview-actions">
+                                        <button id="btn-restore-selected-history" class="save-action-btn primary" style="padding:4px 12px; font-size:12px;" onclick="casicStorage.restoreSelectedHistory()" disabled>⏪ この履歴を復元</button>
+                                        <button id="btn-delete-selected-history" class="save-action-btn danger" style="padding:4px 10px; font-size:12px;" onclick="casicStorage.deleteSelectedHistory()" disabled>削除</button>
+                                    </div>
+                                </div>
+                                <div id="save-preview-file-tabs" class="save-preview-file-tabs"></div>
+                                <textarea id="save-preview-code" class="save-preview-code" readonly spellcheck="false" placeholder="履歴プレビュー..."></textarea>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ③ 設定画面タブ -->
             <div id="tab-pane-settings" class="tab-pane hidden">
                 <div class="settings-tab-layout">
                     <div class="settings-card">
@@ -252,7 +328,7 @@
                 </div>
             </div>
 
-            <!-- ③ JSトランスコンパイル画面タブ（[JS] / [HTML] / [ZIP] 3形式対応） -->
+            <!-- ④ JSトランスコンパイル画面タブ（[JS] / [HTML] / [ZIP] 3形式対応） -->
             <div id="tab-pane-js" class="tab-pane hidden">
                 <div class="func-tab-layout">
                     <div class="pane-header" style="background:#252526; padding:8px 12px; border:1px solid #3c3c3c; border-radius:6px; flex-wrap:wrap; gap:8px;">
@@ -263,10 +339,6 @@
                                 <button id="js-fmt-js" class="js-fmt-btn active" onclick="setTranspileExportFormat('js')">JS</button>
                                 <button id="js-fmt-zip" class="js-fmt-btn" onclick="setTranspileExportFormat('zip')">ZIP</button>
                             </div>
-                            <label id="js-include-runtime-wrap" style="font-size:12px; color:#ccc; display:inline-flex; align-items:center; gap:4px; cursor:pointer; user-select:none;">
-                                <input type="checkbox" id="js-include-runtime" checked onchange="refreshTranspiledJsUI()">
-                                ランタイムを含める
-                            </label>
                             <label id="js-include-runtime-wrap" style="font-size:12px; color:#ccc; display:inline-flex; align-items:center; gap:4px; cursor:pointer; user-select:none;">
                                 <input type="checkbox" id="js-include-runtime" checked onchange="refreshTranspiledJsUI()">
                                 ランタイムを含める
@@ -313,6 +385,7 @@
     <script src="casic-engine.js"></script>
     <script src="casic-fs.js"></script>
     <script src="casic-zip.js"></script>
+    <script src="casic-storage.js"></script>
     <script src="casic-canvas.js"></script>
     <script src="casic-popup.js"></script>
     <script src="casic-ui.js"></script>

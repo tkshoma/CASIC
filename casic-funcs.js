@@ -1,16 +1,237 @@
 // ==========================================
-// 組み込み関数 (1章〜11章: bit, comb, next_comb, g_hit, time, var, g_image hd, 名前空間関数解決 対応)
+// 組み込み関数 (1章〜11章: quad/BigInt優位性・非指数表記・log/pow/find第3引数・bit修正・g_hit・time・var 対応)
 // ==========================================
 
 function formatCleanMathResult(val) {
     if (!Number.isFinite(val)) return formatFloatStorage(val);
     const cleaned = Number(val.toPrecision(15));
-    if (Object.is(cleaned, -0)) return 0;
-    return Number.isSafeInteger(cleaned) ? cleaned : String(cleaned);
+    if (Object.is(cleaned, -0) || cleaned === 0) return 0;
+    return Number.isSafeInteger(cleaned) ? cleaned : numToPlainString(cleaned);
+}
+
+function formatCleanFloatResult(val) {
+    if (!Number.isFinite(val)) return formatFloatStorage(val);
+    const cleaned = Number(val.toPrecision(15));
+    return formatFloatStorage(Object.is(cleaned, -0) ? 0 : cleaned);
+}
+
+function computeBigIntLn(b) {
+    if (b <= 0n) return b === 0n ? -Infinity : NaN;
+    const bitLen = b.toString(2).length;
+    if (bitLen <= 53) return Math.log(Number(b));
+    const shift = bitLen - 53;
+    const top = Number(b >> BigInt(shift));
+    return Math.log(top) + shift * Math.LN2;
+}
+
+function computeCasicLn(rawVal) {
+    const r = getCasicNumRank(rawVal);
+    if (r === 2) {
+        return computeBigIntLn(toCasicBig(rawVal));
+    }
+    if (r === 4) {
+        const q = toCasicQuad(rawVal);
+        if (q <= 0n) return q === 0n ? -Infinity : NaN;
+        return computeBigIntLn(q) - QUAD_DECIMALS * Math.LN10;
+    }
+    return Math.log(toCasicNum(rawVal));
+}
+
+function executeLogFunction(mode, args) {
+    if (args.length === 0) throw new Error(mode + '関数には引数が必要です');
+    const r0 = getCasicNumRank(args[0]);
+    const hasBase = (mode === 'log' && args.length >= 2 && cleanText(args[1]) !== '');
+    const r1 = hasBase ? getCasicNumRank(args[1]) : 1;
+
+    // quad 優位性: 引数に高精度小数を含む場合は 40桁精度の quad を返す
+    if (r0 === 4 || r1 === 4) {
+        const q0 = toCasicQuad(args[0]);
+        if (q0 === 0n) return '-inf';
+        if (q0 < 0n) return 'NaN';
+        if (mode === 'log2') return formatQuadStorage(quadLog2Scaled(q0));
+        if (mode === 'log10') return formatQuadStorage(quadLog10Scaled(q0));
+        if (!hasBase) return formatQuadStorage(quadLnScaled(q0));
+        const q1 = toCasicQuad(args[1]);
+        if (q1 <= 0n || q1 === QUAD_SCALE) {
+            return formatFloatStorage(Math.log(toCasicNum(args[0])) / Math.log(toCasicNum(args[1])));
+        }
+        return formatQuadStorage(quadLogBaseScaled(q0, q1));
+    }
+
+    if (mode === 'log2') {
+        if (r0 === 2) {
+            const b = toCasicBig(args[0]);
+            if (b <= 0n) return formatFloatStorage(b === 0n ? -Infinity : NaN);
+            const bitLen = b.toString(2).length;
+            if (bitLen <= 53) return formatCleanFloatResult(Math.log2(Number(b)));
+            const shift = bitLen - 53;
+            return formatCleanFloatResult(Math.log2(Number(b >> BigInt(shift))) + shift);
+        }
+        return formatCleanFloatResult(Math.log2(toCasicNum(args[0])));
+    }
+    if (mode === 'log10') {
+        if (r0 === 2) {
+            return formatCleanFloatResult(computeCasicLn(args[0]) / Math.LN10);
+        }
+        return formatCleanFloatResult(Math.log10(toCasicNum(args[0])));
+    }
+    const ln1 = computeCasicLn(args[0]);
+    if (!hasBase) {
+        return formatCleanFloatResult(ln1);
+    }
+    const lnBase = computeCasicLn(args[1]);
+    return formatCleanFloatResult(ln1 / lnBase);
+}
+
+function executePowFunction(args) {
+    if (args.length < 2) throw new Error('pow関数には2つまたは3つの引数が必要です');
+    const aRaw = args[0];
+    const bRaw = args[1];
+    const ra = getCasicNumRank(aRaw);
+    const rb = getCasicNumRank(bRaw);
+
+    if (args.length === 2) {
+        const maxR = ra > rb ? ra : rb;
+        if (maxR === 4) {
+            return formatQuadStorage(quadPowScaled(toCasicQuad(aRaw), bRaw));
+        }
+        if (maxR === 3) {
+            return formatFloatStorage(Math.pow(toCasicNum(aRaw), toCasicNum(bRaw)));
+        }
+        const expBig = toCasicBig(bRaw);
+        if (maxR === 2) {
+            if (expBig < 0n) return formatFloatStorage(Math.pow(toCasicNum(aRaw), toCasicNum(bRaw)));
+            return bigIntPow(toCasicBig(aRaw), expBig).toString() + 'n';
+        }
+        if (expBig < 0n) {
+            return formatFloatStorage(Math.pow(toCasicNum(aRaw), toCasicNum(bRaw)));
+        }
+        let base = Math.trunc(toCasicNum(aRaw));
+        let exp = Number(expBig);
+        if (Number.isSafeInteger(base) && Number.isSafeInteger(exp)) {
+            let res = 1;
+            let b = base;
+            let e = exp;
+            let overflowed = false;
+            while (e > 0) {
+                if ((e & 1) === 1) {
+                    const nextRes = res * b;
+                    if (!Number.isSafeInteger(nextRes)) { overflowed = true; break; }
+                    res = nextRes;
+                }
+                e = Math.floor(e / 2);
+                if (e > 0) {
+                    const nextB = b * b;
+                    if (!Number.isSafeInteger(nextB)) { overflowed = true; break; }
+                    b = nextB;
+                }
+            }
+            if (!overflowed) return res;
+        }
+        const bigRes = bigIntPow(toCasicBig(aRaw), expBig);
+        const numRes = Number(bigRes);
+        return Number.isSafeInteger(numRes) ? numRes : bigRes.toString();
+    }
+
+    // 3引数: pow(n1, n2, n3) = (n1 ^ n2) % n3
+    const cRaw = args[2];
+    const rc = getCasicNumRank(cRaw);
+    const maxR3 = Math.max(ra, rb, rc);
+    const hasBig = (ra === 2 || rb === 2 || rc === 2);
+
+    if (maxR3 === 1) {
+        const modNum = Math.abs(Math.trunc(toCasicNum(cRaw)));
+        if (modNum === 0) throw new Error('0による剰余です');
+        if (modNum === 1) return 0;
+        const expNum = Math.trunc(toCasicNum(bRaw));
+        if (expNum < 0) return 0;
+        if (modNum <= 94906265 && Number.isSafeInteger(expNum)) {
+            let base = Math.trunc(toCasicNum(aRaw)) % modNum;
+            if (base < 0) base += modNum;
+            let res = 1;
+            let e = expNum;
+            while (e > 0) {
+                if ((e & 1) === 1) res = (res * base) % modNum;
+                base = (base * base) % modNum;
+                e = Math.floor(e / 2);
+            }
+            return res;
+        }
+    }
+
+    const resBig = bigIntModPow(toCasicBig(aRaw), toCasicBig(bRaw), toCasicBig(cRaw));
+    if (maxR3 === 4) return formatQuadStorage(resBig * QUAD_SCALE);
+    if (maxR3 === 3) return formatFloatStorage(Number(resBig));
+    if (hasBig) return resBig.toString() + 'n';
+    const numRes = Number(resBig);
+    return Number.isSafeInteger(numRes) ? numRes : resBig.toString();
+}
+
+function executeFindFunction(argResults, args) {
+    if (args.length < 2) return 0;
+    const target = resolveArgAsCollectionOrValue(argResults[0]);
+    const needle = args[1];
+    const nth = (args.length >= 3 && cleanText(args[2]) !== '') ? Math.trunc(toCasicNum(args[2])) : 1;
+    if (nth === 0) return 0;
+
+    if (Array.isArray(target)) {
+        if (nth > 0) {
+            let hit = 0;
+            for (let i = 0; i < target.length; i++) {
+                if (areCasicValuesEqual(target[i], needle)) {
+                    hit++;
+                    if (hit === nth) return i + 1;
+                }
+            }
+            return 0;
+        }
+        const fromBack = -nth;
+        let hit = 0;
+        for (let i = target.length - 1; i >= 0; i--) {
+            if (areCasicValuesEqual(target[i], needle)) {
+                hit++;
+                if (hit === fromBack) return i + 1;
+            }
+        }
+        return 0;
+    }
+
+    const str = toDisplayString(target);
+    const sub = toDisplayString(needle);
+    if (sub === '') return 0;
+
+    const matches = [];
+    let pos = 0;
+    while (pos <= str.length - sub.length) {
+        const idx = str.indexOf(sub, pos);
+        if (idx === -1) break;
+        matches.push(idx);
+        pos = idx + sub.length;
+    }
+    if (matches.length === 0) return 0;
+
+    const matchIdx = nth > 0 ? (nth - 1) : (matches.length + nth);
+    if (matchIdx < 0 || matchIdx >= matches.length) return 0;
+    const rawIdx = matches[matchIdx];
+    return hasSurrogatePair(str) ? (Array.from(str.slice(0, rawIdx)).length + 1) : (rawIdx + 1);
 }
 
 function executeTrigFunction(mode, degRaw) {
-    const deg = toCasicNum(degRaw);
+    const r = getCasicNumRank(degRaw);
+    if (r === 4) {
+        const degQ = toCasicQuad(degRaw);
+        if (mode === 'tan') return quadTanDegScaled(degQ);
+        const sc = quadSinCosDegScaled(degQ);
+        return formatQuadStorage(mode === 'sin' ? sc.sinQ : sc.cosQ);
+    }
+
+    let deg;
+    if (r === 2) {
+        const b = toCasicBig(degRaw);
+        deg = Number(((b % 360n) + 360n) % 360n);
+    } else {
+        deg = toCasicNum(degRaw);
+    }
     if (!Number.isFinite(deg)) return 0;
 
     const norm360 = ((deg % 360) + 360) % 360;
@@ -37,6 +258,19 @@ function executeTrigFunction(mode, degRaw) {
         return formatCleanMathResult(Math.tan(rad));
     }
     return 0;
+}
+
+function executeBigIntAtan2Deg(yBig, xBig) {
+    const ay = yBig < 0n ? -yBig : yBig;
+    const ax = xBig < 0n ? -xBig : xBig;
+    const maxB = ay > ax ? ay : ax;
+    if (maxB === 0n) return 0;
+    const bitLen = maxB.toString(2).length;
+    if (bitLen > 53) {
+        const sh = BigInt(bitLen - 53);
+        return Math.atan2(Number(yBig >> sh), Number(xBig >> sh)) * (180 / Math.PI);
+    }
+    return Math.atan2(Number(yBig), Number(xBig)) * (180 / Math.PI);
 }
 
 function executeSqueezeFunction(args) {
@@ -434,8 +668,13 @@ function executeBitFunction(args) {
     const pos = Math.trunc(toCasicNum(args[1]));
     if (pos < 1) return 0;
     const v = args[0];
-    if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= 0x7fffffff && pos <= 31) {
-        return (v >>> (pos - 1)) & 1;
+    if (typeof v === 'number' && Number.isSafeInteger(v)) {
+        if (pos <= 32) return (v >>> (pos - 1)) & 1;
+        if (v >= 0) {
+            if (pos <= 53) return (Math.floor(v / 4294967296) >>> (pos - 33)) & 1;
+            return 0;
+        }
+        return Number((BigInt(v) >> BigInt(pos - 1)) & 1n);
     }
     const b = toCasicBig(v);
     return Number((b >> BigInt(pos - 1)) & 1n);
@@ -526,7 +765,12 @@ function getCachedImageAlphaData(img) {
 
 function buildImageHitSpec(dictObj, imgName) {
     const imgAsset = typeof getImportedImage === 'function' ? getImportedImage(imgName) : null;
-    if (!imgAsset || !imgAsset.img) return null;
+    if (!imgAsset || !imgAsset.img) {
+        if (typeof pushMissingAssetWarning === 'function' && imgName) {
+            pushMissingAssetWarning('画像', imgName, null);
+        }
+        return null;
+    }
 
     const img = imgAsset.img;
     const alphaInfo = getCachedImageAlphaData(img);
@@ -703,15 +947,22 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     if (funcNameLower === 'abs') {
         if (args.length === 0) return 0;
         const v = args[0];
-        if (typeof v === 'number') return Math.abs(v);
+        if (typeof v === 'number') {
+            const res = Math.abs(v);
+            return Number.isSafeInteger(res) ? res : numToPlainString(res);
+        }
         const r = getCasicNumRank(v);
+        if (r === 4) {
+            const q = toCasicQuad(v);
+            return formatQuadStorage(q < 0n ? -q : q);
+        }
         if (r === 2) {
             const b = toCasicBig(v);
             return (b < 0n ? -b : b).toString() + 'n';
         }
         if (r === 3) return formatFloatStorage(Math.abs(toCasicNum(v)));
         const res = Math.abs(toCasicNum(v));
-        return Number.isSafeInteger(res) ? res : String(res);
+        return Number.isSafeInteger(res) ? res : numToPlainString(res);
     }
     if (funcNameLower === 'not') {
         if (args.length === 0) return 1;
@@ -719,6 +970,21 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     }
     if (funcNameLower === 'sqrt') {
         if (args.length === 0) return "0.0";
+        const r = getCasicNumRank(args[0]);
+        if (r === 4) {
+            return formatQuadStorage(quadSqrtScaled(toCasicQuad(args[0])));
+        }
+        if (r === 2) {
+            const b = toCasicBig(args[0]);
+            if (b < 0n) throw new Error('sqrt関数に負の数は指定できません');
+            const bitLen = b.toString(2).length;
+            if (bitLen > 1020) {
+                const shift = (bitLen - 53) & ~1;
+                const top = Number(b >> BigInt(shift));
+                return formatFloatStorage(Math.sqrt(top) * Math.pow(2, shift / 2));
+            }
+            return formatFloatStorage(Math.sqrt(Number(b)));
+        }
         const n = toCasicNum(args[0]);
         if (n < 0) throw new Error('sqrt関数に負の数は指定できません');
         return formatFloatStorage(Math.sqrt(n));
@@ -732,7 +998,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         const n1Val = args[0];
         const n2Val = args.length >= 2 ? args[1] : 0;
         const n2 = Math.max(0, Math.trunc(toCasicNum(n2Val)));
-        let rawStr = applyRoundingFunction('round', n1Val, String(-n2));
+        let rawStr = toDisplayString(applyRoundingFunction('round', n1Val, String(-n2)));
         if (n2 > 0) {
             if (rawStr.indexOf('.') === -1) rawStr += '.';
             const decimalParts = rawStr.split('.');
@@ -756,7 +1022,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
             let acc = 0;
             for (let i = 0; i < items.length; i++) {
                 const cur = items[i];
-                if (typeof cur === 'number' && typeof acc === 'number' && Number.isSafeInteger(acc + cur)) {
+                if (typeof cur === 'number' && typeof acc === 'number' && Number.isInteger(acc) && Number.isInteger(cur) && Number.isSafeInteger(acc + cur)) {
                     acc += cur;
                     continue;
                 }
@@ -767,9 +1033,12 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
             return acc;
         }
         let best = null;
+        let maxRank = 1;
         for (let i = 0; i < items.length; i++) {
             const cur = items[i];
             if (!isNumericLiteralString(cur)) continue;
+            const cr = getCasicNumRank(cur);
+            if (cr > maxRank) maxRank = cr;
             if (best === null) {
                 best = cur;
             } else {
@@ -779,7 +1048,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
                 }
             }
         }
-        return best !== null ? best : 0;
+        return best !== null ? promoteValueToRank(best, maxRank) : 0;
     }
     if (funcNameLower === 'gcd' || funcNameLower === 'lcm') {
         let items = [];
@@ -790,16 +1059,19 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
             items = args;
         }
         if (items.length === 0) return 0;
-        let hasBig = false;
+        let maxRank = 1;
         const bigList = items.map(function(x) {
-            if (getCasicNumRank(x) === 2) hasBig = true;
+            const r = getCasicNumRank(x);
+            if (r > maxRank) maxRank = r;
             return toCasicBig(x);
         });
         let acc = bigList[0] < 0n ? -bigList[0] : bigList[0];
         for (let i = 1; i < bigList.length; i++) {
             acc = (funcNameLower === 'gcd') ? bigIntGcd(acc, bigList[i]) : bigIntLcm(acc, bigList[i]);
         }
-        if (hasBig) return acc.toString() + 'n';
+        if (maxRank === 4) return formatQuadStorage(acc * QUAD_SCALE);
+        if (maxRank === 3) return formatFloatStorage(Number(acc));
+        if (maxRank === 2) return acc.toString() + 'n';
         const numRes = Number(acc);
         return Number.isSafeInteger(numRes) ? numRes : acc.toString();
     }
@@ -820,18 +1092,49 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         const v1 = args[0];
         const v2 = args[1];
         const v3 = args[2];
+        const maxRank = Math.max(getCasicNumRank(v1), getCasicNumRank(v2), getCasicNumRank(v3));
         const lo = compareCasicNumericSort(v2, v3) <= 0 ? v2 : v3;
         const hi = compareCasicNumericSort(v2, v3) <= 0 ? v3 : v2;
-        if (compareCasicNumericSort(v1, lo) < 0) return lo;
-        if (compareCasicNumericSort(v1, hi) > 0) return hi;
-        return v1;
+        let chosen = v1;
+        if (compareCasicNumericSort(v1, lo) < 0) chosen = lo;
+        else if (compareCasicNumericSort(v1, hi) > 0) chosen = hi;
+        return promoteValueToRank(chosen, maxRank);
     }
     if (funcNameLower === 'dist') {
         if (args.length < 2) throw new Error('dist関数には少なくとも2つの引数 dist(n1, n2, [n3, n4]) が必要です');
+        const has3 = args.length >= 3 && cleanText(args[2]) !== '';
+        const has4 = args.length >= 4 && cleanText(args[3]) !== '';
+        const maxRank = Math.max(
+            getCasicNumRank(args[0]),
+            getCasicNumRank(args[1]),
+            has3 ? getCasicNumRank(args[2]) : 1,
+            has4 ? getCasicNumRank(args[3]) : 1
+        );
+        if (maxRank === 4) {
+            const dxQ = (has3 ? toCasicQuad(args[2]) : 0n) - toCasicQuad(args[0]);
+            const dyQ = (has4 ? toCasicQuad(args[3]) : 0n) - toCasicQuad(args[1]);
+            return formatQuadStorage(quadHypotScaled(dxQ, dyQ));
+        }
+        if (maxRank === 2) {
+            const dxB = (has3 ? toCasicBig(args[2]) : 0n) - toCasicBig(args[0]);
+            const dyB = (has4 ? toCasicBig(args[3]) : 0n) - toCasicBig(args[1]);
+            const sumSq = dxB * dxB + dyB * dyB;
+            if (sumSq === 0n) return 0;
+            const rInt = bigIntISqrt(sumSq);
+            if (rInt * rInt === sumSq) {
+                return rInt.toString() + 'n';
+            }
+            const bitLen = sumSq.toString(2).length;
+            if (bitLen > 1020) {
+                const shift = (bitLen - 53) & ~1;
+                return formatCleanMathResult(Math.sqrt(Number(sumSq >> BigInt(shift))) * Math.pow(2, shift / 2));
+            }
+            return formatCleanMathResult(Math.sqrt(Number(sumSq)));
+        }
         const x1 = toCasicNum(args[0]);
         const y1 = toCasicNum(args[1]);
-        const x2 = (args.length >= 3 && cleanText(args[2]) !== '') ? toCasicNum(args[2]) : 0;
-        const y2 = (args.length >= 4 && cleanText(args[3]) !== '') ? toCasicNum(args[3]) : 0;
+        const x2 = has3 ? toCasicNum(args[2]) : 0;
+        const y2 = has4 ? toCasicNum(args[3]) : 0;
         return formatCleanMathResult(Math.hypot(x2 - x1, y2 - y1));
     }
     if (funcNameLower === 'sin' || funcNameLower === 'cos' || funcNameLower === 'tan') {
@@ -840,6 +1143,13 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     }
     if (funcNameLower === 'atan2') {
         if (args.length < 2) throw new Error('atan2関数には2つの引数 atan2(x, y) が必要です');
+        const maxRank = Math.max(getCasicNumRank(args[0]), getCasicNumRank(args[1]));
+        if (maxRank === 4) {
+            return formatQuadStorage(quadAtan2DegScaled(toCasicQuad(args[0]), toCasicQuad(args[1])));
+        }
+        if (maxRank === 2) {
+            return formatCleanMathResult(executeBigIntAtan2Deg(toCasicBig(args[1]), toCasicBig(args[0])));
+        }
         const x = toCasicNum(args[0]);
         const y = toCasicNum(args[1]);
         const deg = Math.atan2(y, x) * (180 / Math.PI);
@@ -855,21 +1165,30 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     }
     if (funcNameLower === 'angle') {
         if (args.length < 2) throw new Error('angle関数には2つまたは4つの引数が必要です');
-        let dx = 0;
-        let dy = 0;
-        if (args.length >= 4) {
-            const x1 = toCasicNum(args[0]);
-            const y1 = toCasicNum(args[1]);
-            const x2 = toCasicNum(args[2]);
-            const y2 = toCasicNum(args[3]);
-            dx = x2 - x1;
-            dy = y2 - y1;
-        } else {
-            dx = toCasicNum(args[0]);
-            dy = toCasicNum(args[1]);
+        const is4 = args.length >= 4;
+        const maxRank = is4
+            ? Math.max(getCasicNumRank(args[0]), getCasicNumRank(args[1]), getCasicNumRank(args[2]), getCasicNumRank(args[3]))
+            : Math.max(getCasicNumRank(args[0]), getCasicNumRank(args[1]));
+        if (maxRank === 4) {
+            const dxQ = is4 ? (toCasicQuad(args[2]) - toCasicQuad(args[0])) : toCasicQuad(args[0]);
+            const dyQ = is4 ? (toCasicQuad(args[3]) - toCasicQuad(args[1])) : toCasicQuad(args[1]);
+            return formatQuadStorage(quadAtan2DegScaled(dyQ, dxQ));
         }
+        if (maxRank === 2) {
+            const dxB = is4 ? (toCasicBig(args[2]) - toCasicBig(args[0])) : toCasicBig(args[0]);
+            const dyB = is4 ? (toCasicBig(args[3]) - toCasicBig(args[1])) : toCasicBig(args[1]);
+            return formatCleanMathResult(executeBigIntAtan2Deg(dxB, dyB));
+        }
+        const dx = is4 ? (toCasicNum(args[2]) - toCasicNum(args[0])) : toCasicNum(args[0]);
+        const dy = is4 ? (toCasicNum(args[3]) - toCasicNum(args[1])) : toCasicNum(args[1]);
         const deg = Math.atan2(dx, dy) * (180 / Math.PI);
         return formatCleanMathResult(deg);
+    }
+    if (funcNameLower === 'log' || funcNameLower === 'log2' || funcNameLower === 'log10') {
+        return executeLogFunction(funcNameLower, args);
+    }
+    if (funcNameLower === 'pow') {
+        return executePowFunction(args);
     }
 
     // 3. ビット演算の関数
@@ -984,13 +1303,21 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         if (args.length === 0) return "0n";
         return toCasicBig(args[0]).toString() + 'n';
     }
+    if (funcNameLower === 'quad') {
+        if (args.length === 0) return "0q";
+        return formatQuadStorage(toCasicQuad(args[0]));
+    }
     if (funcNameLower === 'num') {
         if (args.length === 0) return 0;
         const v = args[0];
-        if (typeof v === 'number') return Math.trunc(v);
-        if (getCasicNumRank(v) === 3) return formatFloatStorage(toCasicNum(v));
+        if (typeof v === 'number') return Number.isSafeInteger(v) ? v : formatFloatStorage(v);
+        const r = getCasicNumRank(v);
+        if (r === 3 || r === 4) {
+            const f = toCasicNum(v);
+            return Number.isSafeInteger(f) ? f : formatFloatStorage(f);
+        }
         const tr = Math.trunc(toCasicNum(v));
-        return Number.isSafeInteger(tr) ? tr : String(tr);
+        return Number.isSafeInteger(tr) ? tr : numToPlainString(tr);
     }
 
     // 6 & 7. 文字列・配列共通 & 文字列の関数
@@ -1043,20 +1370,7 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
         return (hasSurrogatePair(s) ? Array.from(s) : s.split('')).sort().join('');
     }
     if (funcNameLower === 'find') {
-        if (args.length < 2) return 0;
-        const target = resolveArgAsCollectionOrValue(argResults[0]);
-        const needle = args[1];
-        if (Array.isArray(target)) {
-            for (let i = 0; i < target.length; i++) {
-                if (areCasicValuesEqual(target[i], needle)) return i + 1;
-            }
-            return 0;
-        }
-        const str = toDisplayString(target);
-        const sub = toDisplayString(needle);
-        const idx = str.indexOf(sub);
-        if (idx === -1) return 0;
-        return hasSurrogatePair(str) ? (Array.from(str.slice(0, idx)).length + 1) : (idx + 1);
+        return executeFindFunction(argResults, args);
     }
     if (funcNameLower === 'count') {
         if (args.length === 0) return {};
@@ -1213,6 +1527,17 @@ function callBuiltinFunction(rawFuncNameLower, argResults) {
     if (funcNameLower === 'file') {
         if (args.length === 0) return "";
         const filename = toDisplayString(args[0]);
+        if (typeof casicFs !== 'undefined' && typeof casicFs.findNodeByPath === 'function') {
+            const node = casicFs.findNodeByPath(filename, true);
+            if (node && node.type === 'file' && (node.assetKind === 'casic' || node.assetKind === 'text')) {
+                casicFs.saveActiveEditorContent();
+                return String(node.content || '');
+            }
+            if (typeof pushMissingAssetWarning === 'function') {
+                pushMissingAssetWarning('ファイル', filename, null);
+            }
+            return "";
+        }
         if (typeof getImportedText === 'function') {
             return getImportedText(filename);
         }

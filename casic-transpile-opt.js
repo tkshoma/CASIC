@@ -503,7 +503,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                     return { type: 'ANY', nonNeg: false, isPos: false };
                 }
 
-                // 新規ビット演算系組み込み関数の型推論
+                // ビット演算系組み込み関数の型推論
                 if (normFn === 'bit') {
                     for (let a = 0; a < args.length; a++) markNumUse(args[a]);
                     if (args.length <= 1) {
@@ -521,6 +521,17 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                     const ok = args.length >= 1 && args[0].type === 'INT';
                     return { type: ok ? 'INT' : 'ANY', nonNeg: ok, isPos: false };
                 }
+                if (normFn === 'quad' || normFn === 'log' || normFn === 'log2' || normFn === 'log10') {
+                    for (let a = 0; a < args.length; a++) markNumUse(args[a]);
+                    return { type: 'ANY', nonNeg: false, isPos: false };
+                }
+                if (normFn === 'pow') {
+                    for (let a = 0; a < args.length; a++) markNumUse(args[a]);
+                    if (args.length >= 3 && args[0].type === 'INT' && args[1].type === 'INT' && args[2].type === 'INT') {
+                        return { type: 'INT', nonNeg: true, isPos: false };
+                    }
+                    return { type: 'ANY', nonNeg: false, isPos: false };
+                }
 
                 if (OPT_STRING_ONLY_FUNCS.has(normFn)) {
                     for (let a = 0; a < args.length; a++) markStrUse(args[a]);
@@ -536,6 +547,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                 }
                 if (normFn === 'find') {
                     if (args.length >= 1 && !args[0].isArrVal) markStrUse(args[0]);
+                    if (args.length >= 3) markNumUse(args[2]);
                     return { type: 'INT', nonNeg: true, isPos: false };
                 }
                 if (normFn === 'bs') {
@@ -552,7 +564,7 @@ function analyzeExprForOpt(exprStr, scopeCtx, optState, recordUsage, expectedCon
                 }
                 if (normFn === 'round' || normFn === 'floor' || normFn === 'ceil' || normFn === 'trunc') {
                     if (args.length >= 1) markNumUse(args[0]);
-                    if (args.length === 1 || (args.length >= 2 && args[1].isIntConst && args[1].intVal >= 0)) {
+                    if (args.length >= 1 && args[0].type === 'INT' && (args.length === 1 || (args.length >= 2 && args[1].isIntConst && args[1].intVal >= 0))) {
                         return { type: 'INT', nonNeg: Boolean(args[0] && args[0].nonNeg), isPos: false };
                     }
                     return { type: 'ANY', nonNeg: false, isPos: false };
@@ -1727,6 +1739,8 @@ function emitOptBitwiseFunc(normFn, argNodes) {
             const n1 = argNodes[0];
             const n2 = argNodes[1];
             const pure = Boolean((n1.isSimplePure || n1.isPureExpr) && (n2.isSimplePure || n2.isPureExpr));
+
+            // 桁指定が定数の場合: 1..32 は ToUint32 論理右シフト、33..53 (非負) は上位ワード除算シフト
             if (n2.isIntConst) {
                 if (n2.intVal < 1) {
                     return { code: '0', isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isIntConst: true, intVal: 0, isSimplePure: true, isPureExpr: true };
@@ -1734,29 +1748,34 @@ function emitOptBitwiseFunc(normFn, argNodes) {
                 if (n2.intVal === 1) {
                     return { code: '(' + n1.code + ' & 1)', isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isPureExpr: pure };
                 }
-                if (n2.intVal <= 31) {
-                    return { code: '((' + n1.code + ' >> ' + (n2.intVal - 1) + ') & 1)', isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isPureExpr: pure };
+                if (n2.intVal <= 32) {
+                    return { code: '((' + n1.code + ' >>> ' + (n2.intVal - 1) + ') & 1)', isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isPureExpr: pure };
                 }
-                return null; // 32桁目以上は BigInt 対応の _rt.f_bit へ
+                if (n2.intVal <= 53 && n1.nonNeg) {
+                    return { code: '((Math.floor(' + n1.code + ' / 4294967296) >>> ' + (n2.intVal - 33) + ') & 1)', isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true, isInt: true, nonNeg: true, isPureExpr: pure };
+                }
+                return null;
             }
-            if (n2.isPos) {
+
+            // 桁指定が動的な場合: 1..32 は高速インラインシフト、33以上・0以下は _rt.f_bit へ自動フォールバック
+            if (n1.isSimplePure && n2.isSimplePure) {
+                if (n2.isPos) {
+                    return {
+                        code: '(' + n2.code + ' <= 32 ? ((' + n1.code + ' >>> (' + n2.code + ' - 1)) & 1) : _rt.f_bit(' + n1.code + ', ' + n2.code + '))',
+                        isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true,
+                        isInt: true, nonNeg: true, isPureExpr: pure
+                    };
+                }
                 return {
-                    code: '((' + n1.code + ' >> (' + n2.code + ' - 1)) & 1)',
+                    code: '(' + n2.code + ' >= 1 && ' + n2.code + ' <= 32 ? ((' + n1.code + ' >>> (' + n2.code + ' - 1)) & 1) : _rt.f_bit(' + n1.code + ', ' + n2.code + '))',
                     isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true,
                     isInt: true, nonNeg: true, isPureExpr: pure
                 };
             }
-            if (n2.isSimplePure) {
-                return {
-                    code: '(' + n2.code + ' >= 1 ? ((' + n1.code + ' >> (' + n2.code + ' - 1)) & 1) : 0)',
-                    isTrueSpecial: false, isBoolInt: true, isDirectVarVal: true,
-                    isInt: true, nonNeg: true, isPureExpr: pure
-                };
-            }
+            return null;
         }
     }
     if (normFn === 'comb' && argNodes.length === 3 && argNodes[0].isInt && argNodes[1].isInt && argNodes[2].isIntConst && argNodes[2].intVal === 1) {
-        // comb(n, k, 1) で k が安全な定数 (1..30) なら ((1 << k) - 1) の初期マスクへ展開可能（n >= k チェック付き）
         const n1 = argNodes[0];
         const n2 = argNodes[1];
         if (n2.isIntConst && n2.intVal >= 1 && n2.intVal <= 30) {

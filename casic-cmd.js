@@ -82,6 +82,20 @@ function ensureGameModeForAsync(cmdName, lineNum) {
     }
 }
 
+function pushMissingAssetWarning(kindLabel, rawName, lineNum) {
+    const prefix = lineNum ? ('[Line ' + lineNum + '] ') : '';
+    const msg = prefix + '[警告] ' + kindLabel + ' "' + rawName + '" が読み込まれていません。画像・音声・フォント・外部テキストは自動保存されないため、「保存」タブからプロジェクトファイル (.casicp) を再読み込みするかファイルをインポートしてください。';
+    if (state.warnings.indexOf(msg) === -1) {
+        state.warnings.push(msg);
+    }
+}
+
+function isBuiltinFontName(rawFont) {
+    const f = cleanText(rawFont || '').toLowerCase();
+    return f === '' || f === 'sans-serif' || f === 'monospace' || f === 'serif' || f === 'cursive' ||
+           f === 'pixel' || f === 'dotgothic16' || f === 'marugo' || f === 'zen maru gothic';
+}
+
 // ==========================================
 // 2. 動的変数(var)・辞書・配列・変数の代入命令
 // ==========================================
@@ -1194,15 +1208,27 @@ function executeResetinCommand(restRaw) {
     state.inputPtr = 0;
 }
 
-function executeFileinCommand(restRaw) {
+function executeFileinCommand(restRaw, lineNum) {
     const trimmed = cleanText(restRaw);
     if (trimmed === '') {
         throw new Error('filein命令にはファイル名を指定してください');
     }
     const filename = toDisplayString(evaluateExpression(trimmed));
+    let found = false;
     let content = '';
-    if (typeof getImportedText === 'function') {
+    if (typeof casicFs !== 'undefined' && typeof casicFs.findNodeByPath === 'function') {
+        const node = casicFs.findNodeByPath(filename, true);
+        if (node && node.type === 'file' && (node.assetKind === 'casic' || node.assetKind === 'text')) {
+            found = true;
+            casicFs.saveActiveEditorContent();
+            content = String(node.content || '');
+        }
+    } else if (typeof getImportedText === 'function') {
         content = getImportedText(filename);
+        found = content !== '';
+    }
+    if (!found) {
+        pushMissingAssetWarning('ファイル', filename, lineNum);
     }
     state.customInputText = stripZeroWidthChars(content).split('\r\n').join('\n');
     state.inputPtr = 0;
@@ -1534,7 +1560,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         const s = str(args[0], "");
         const imgAsset = typeof getImportedImage === 'function' ? getImportedImage(s) : null;
         if (!imgAsset || !imgAsset.img) {
-            state.warnings.push('[Line ' + lineNum + '] 画像 "' + s + '" が見つからないかインポートされていません');
+            pushMissingAssetWarning('画像', s, lineNum);
             return;
         }
 
@@ -1596,7 +1622,11 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
         const x = Number(d['x']) || 0;
         const y = Number(d['y']) || 0;
         const size = Number(d['size']) || 30;
-        const font = typeof resolveCasicFontFamily === 'function' ? resolveCasicFontFamily(String(d['font'] || '')) : 'sans-serif';
+        const rawFont = String(d['font'] || '');
+        const font = typeof resolveCasicFontFamily === 'function' ? resolveCasicFontFamily(rawFont) : 'sans-serif';
+        if (!isBuiltinFontName(rawFont) && font === rawFont && typeof casicFs !== 'undefined') {
+            pushMissingAssetWarning('フォント', rawFont, lineNum);
+        }
         const color = d['color'] !== undefined ? String(d['color']) : '#000000';
         const alpha = d['alpha'] !== undefined ? Number(d['alpha']) : 1;
         const rot = Number(d['rot']) || 0;
@@ -1668,7 +1698,7 @@ function executeGraphicsOrAudioCommand(cmdLower, restRaw, lineNum) {
 
         const audioAsset = typeof getImportedAudio === 'function' ? getImportedAudio(s1) : null;
         if (!audioAsset || !audioAsset.url) {
-            state.warnings.push('[Line ' + lineNum + '] 音声 "' + s1 + '" が見つからないかインポートされていません');
+            pushMissingAssetWarning('音声', s1, lineNum);
             return;
         }
 
